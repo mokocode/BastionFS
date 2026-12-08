@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/bastionfs-logo.jpg" alt="BastionFS Logo" width="220" />
+</p>
+
 # BastionFS
 
 **BastionFS** is a modern, Zero Trust network filesystem written in **Rust**, designed to replace SMB + Kerberos in high-security enterprise and defense environments — both in connected corporate networks (**Microsoft Entra ID / Authentik**) and fully isolated **air-gapped** zones.

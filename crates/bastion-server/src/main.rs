@@ -6,9 +6,7 @@ use bastion_crypto::{
 };
 use bastion_policy::PolicyEngine;
 use bastion_proto::Classification;
-use bastion_server::{
-    ServerState, bind_quic_endpoint, build_auth_router, https::serve_https, serve_quic,
-};
+use bastion_server::{ServerState, build_auth_router, https::serve_https, serve_quic};
 use bastion_storage::{
     AuditLog, CachedChunkStore, ChunkStore, DirectoryStore, IdentityDirectory, LocalDiskChunkStore,
     MetadataStore, PostgresIdentityDirectory, PostgresMetadataStore, PostgresSessionStore,
@@ -40,6 +38,12 @@ pub struct ServerSection {
     pub listen_auth_http: String,
     #[serde(default)]
     pub auth_tls_enabled: bool,
+    /// DNS SANs embedded in the server's QUIC and HTTPS TLS certificates (defaults to `["localhost"]`).
+    #[serde(default = "default_tls_dns_names")]
+    pub tls_dns_names: Vec<String>,
+    /// Optional extra IP SANs embedded in the server's TLS certificates (useful when listening on `0.0.0.0`).
+    #[serde(default)]
+    pub tls_ip_addrs: Vec<String>,
     pub data_dir: PathBuf,
     pub metadata_db: PathBuf,
     pub directory_db: Option<PathBuf>,
@@ -80,6 +84,10 @@ pub struct PkiSection {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_tls_dns_names() -> Vec<String> {
+    vec!["localhost".to_string()]
 }
 
 #[derive(Debug, Deserialize)]
@@ -245,7 +253,24 @@ async fn main() -> Result<()> {
     let quic_addr: SocketAddr = cfg.server.listen_quic.parse()?;
     let http_addr: SocketAddr = cfg.server.listen_auth_http.parse()?;
 
-    let endpoint = bind_quic_endpoint(&state, quic_addr, &["localhost".into()])?;
+    let dns_names = if cfg.server.tls_dns_names.is_empty() {
+        default_tls_dns_names()
+    } else {
+        cfg.server.tls_dns_names.clone()
+    };
+
+    let mut extra_ips: Vec<IpAddr> = Vec::new();
+    for raw_ip in &cfg.server.tls_ip_addrs {
+        extra_ips.push(raw_ip.parse()?);
+    }
+
+    let mut quic_ips = vec![quic_addr.ip()];
+    if quic_addr.ip().is_unspecified() {
+        quic_ips.push(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    }
+    quic_ips.extend_from_slice(&extra_ips);
+    let quic_server_cfg = state.build_quic_server_config(&dns_names, &quic_ips)?;
+    let endpoint = quinn::Endpoint::server(quic_server_cfg, quic_addr)?;
     let endpoint_for_shutdown = endpoint.clone();
     let router = build_auth_router(state.clone());
     let listener = tokio::net::TcpListener::bind(http_addr).await?;
@@ -253,17 +278,19 @@ async fn main() -> Result<()> {
     info!(
         %quic_addr,
         %http_addr,
+        ?dns_names,
         auth_tls = cfg.server.auth_tls_enabled,
         air_gapped = cfg.server.air_gapped,
         "BastionFS Server listening"
     );
 
     if cfg.server.auth_tls_enabled {
-        let mut ips = vec![http_addr.ip()];
+        let mut https_ips = vec![http_addr.ip()];
         if http_addr.ip().is_unspecified() {
-            ips.push(IpAddr::V4(Ipv4Addr::LOCALHOST));
+            https_ips.push(IpAddr::V4(Ipv4Addr::LOCALHOST));
         }
-        let tls_cfg = state.build_https_server_config(&["localhost".into()], &ips)?;
+        https_ips.extend_from_slice(&extra_ips);
+        let tls_cfg = state.build_https_server_config(&dns_names, &https_ips)?;
         tokio::select! {
             _ = serve_quic(state.clone(), endpoint) => {},
             res = serve_https(listener, tls_cfg, router) => { res?; },
