@@ -9,9 +9,10 @@ use bastion_crypto::{
     pki::{generate_client_csr, parse_certs_pem, parse_private_key_pem},
 };
 use bastion_proto::{
-    ALPN_BASTIONFS_V1, AuditVerifyResponse, AuthExchangeRequest, AuthExchangeResponse, FileAttr,
-    FileVersion, FsRequest, FsResponse, GcReport, ProtoError, ReloadPolicyRequest, RevokeRequest,
-    RevokeResponse, RotateKekRequest, RotateKekResponse, read_frame, write_frame,
+    ALPN_BASTIONFS_V1, AuditVerifyResponse, AuthExchangeRequest, AuthExchangeResponse,
+    Classification, FileAttr, FileVersion, FsRequest, FsResponse, GcReport, ProtoError,
+    ReloadPolicyRequest, RevokeRequest, RevokeResponse, RotateKekRequest, RotateKekResponse,
+    read_frame, write_frame,
 };
 use chrono::{DateTime, Utc};
 use quinn::{Connection, Endpoint};
@@ -649,6 +650,28 @@ impl BastionClient {
                 share: share.into(),
                 path: path.into(),
                 version,
+            })
+            .await?
+        {
+            FsResponse::Attr(a) => Ok(a),
+            FsResponse::Error(e) => Err(ClientError::Proto(e)),
+            _ => Err(ClientError::Transport("unexpected response".into())),
+        }
+    }
+
+    pub async fn set_label(
+        &self,
+        share: &str,
+        path: &str,
+        classification: Classification,
+        compartment: &str,
+    ) -> Result<FileAttr, ClientError> {
+        match self
+            .request(FsRequest::SetLabel {
+                share: share.into(),
+                path: path.into(),
+                classification,
+                compartment: compartment.into(),
             })
             .await?
         {

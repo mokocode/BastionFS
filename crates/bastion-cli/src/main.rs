@@ -6,7 +6,7 @@ use bastion_client_core::{
     reload_policy_via_admin, revoke_via_admin, rotate_kek_via_admin, run_gc_via_admin,
     verify_audit_via_admin,
 };
-use bastion_proto::{EntryKind, FsResponse, RevokeRequest};
+use bastion_proto::{Classification, EntryKind, FsResponse, RevokeRequest};
 use bastion_storage::AuditLog;
 use clap::{Parser, Subcommand};
 use std::io::Write;
@@ -122,6 +122,28 @@ enum Commands {
         share: String,
         remote_path: String,
         version: u64,
+    },
+    /// Set MAC security classification (0..4) and compartment label on a remote file or directory
+    Label {
+        share: String,
+        remote_path: String,
+        #[arg(long)]
+        classification: i64,
+        #[arg(long, default_value = "")]
+        compartment: String,
+    },
+    /// Recursively upload a local directory tree to a remote share over QUIC/mTLS
+    Push {
+        local_dir: PathBuf,
+        share: String,
+        #[arg(default_value = "/")]
+        remote_dir: String,
+    },
+    /// Recursively download a remote directory tree to a local directory over QUIC/mTLS
+    Pull {
+        share: String,
+        remote_dir: String,
+        local_dir: PathBuf,
     },
     /// Mount a remote share locally (Linux FUSE3 with `--features fuse`)
     Mount { share: String, mountpoint: PathBuf },
@@ -395,6 +417,47 @@ async fn main() -> Result<()> {
             );
             client.close();
         }
+        Commands::Label {
+            share,
+            remote_path,
+            classification,
+            compartment,
+        } => {
+            let client = connect_client(&cli, &session_path).await?;
+            let attr = client
+                .set_label(
+                    share,
+                    remote_path,
+                    Classification::from_i64(*classification),
+                    compartment,
+                )
+                .await?;
+            println!(
+                "Updated label on {share}:{} -> classification={:?}, compartment='{}'",
+                attr.path, attr.classification, attr.compartment
+            );
+            client.close();
+        }
+        Commands::Push {
+            local_dir,
+            share,
+            remote_dir,
+        } => {
+            let client = connect_client(&cli, &session_path).await?;
+            let count = push_dir_recursive(&client, local_dir, share, remote_dir).await?;
+            println!("Pushed {count} file(s) to {share}:{remote_dir}");
+            client.close();
+        }
+        Commands::Pull {
+            share,
+            remote_dir,
+            local_dir,
+        } => {
+            let client = connect_client(&cli, &session_path).await?;
+            let count = pull_dir_recursive(&client, share, remote_dir, local_dir).await?;
+            println!("Pulled {count} file(s) into {}", local_dir.display());
+            client.close();
+        }
         Commands::Mount { share, mountpoint } => {
             let client = connect_client(&cli, &session_path).await?;
             let backend = QuicMountBackend::new(client);
@@ -504,4 +567,66 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+async fn push_dir_recursive(
+    client: &BastionClient,
+    local_root: &std::path::Path,
+    share: &str,
+    remote_root: &str,
+) -> Result<usize> {
+    let base_remote = remote_root.trim_end_matches('/');
+    if !base_remote.is_empty() && base_remote != "/" {
+        let _ = client.mkdir(share, base_remote).await;
+    }
+    let mut stack = vec![(local_root.to_path_buf(), base_remote.to_string())];
+    let mut uploaded = 0usize;
+
+    while let Some((cur_local, cur_remote)) = stack.pop() {
+        for entry in std::fs::read_dir(&cur_local)? {
+            let entry = entry?;
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            let remote_child = format!("{cur_remote}/{name}");
+            if path.is_dir() {
+                let _ = client.mkdir(share, &remote_child).await;
+                stack.push((path, remote_child));
+            } else if path.is_file() {
+                let data = std::fs::read(&path)?;
+                client.write(share, &remote_child, 0, data).await?;
+                uploaded += 1;
+            }
+        }
+    }
+    Ok(uploaded)
+}
+
+async fn pull_dir_recursive(
+    client: &BastionClient,
+    share: &str,
+    remote_root: &str,
+    local_root: &std::path::Path,
+) -> Result<usize> {
+    std::fs::create_dir_all(local_root)?;
+    let mut stack = vec![(remote_root.to_string(), local_root.to_path_buf())];
+    let mut downloaded = 0usize;
+
+    while let Some((cur_remote, cur_local)) = stack.pop() {
+        for entry in client.readdir(share, &cur_remote).await? {
+            let name = entry.path.rsplit('/').next().unwrap_or(&entry.path);
+            let local_child = cur_local.join(name);
+            match entry.kind {
+                EntryKind::Directory => {
+                    std::fs::create_dir_all(&local_child)?;
+                    stack.push((entry.path, local_child));
+                }
+                EntryKind::File => {
+                    let data = client.read(share, &entry.path, 0, 0).await?;
+                    std::fs::write(&local_child, &data)?;
+                    downloaded += 1;
+                }
+            }
+        }
+    }
+    Ok(downloaded)
 }

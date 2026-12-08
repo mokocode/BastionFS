@@ -125,6 +125,12 @@ pub enum FsRequest {
         path: String,
         version: u64,
     },
+    SetLabel {
+        share: String,
+        path: String,
+        classification: Classification,
+        compartment: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -266,6 +272,8 @@ pub enum ProtoError {
     AlreadyExists(String),
     #[error("invalid path: {0}")]
     InvalidPath(String),
+    #[error("share quota exceeded: {0}")]
+    QuotaExceeded(String),
     #[error("frame error: {0}")]
     Frame(String),
     #[error("internal error: {0}")]

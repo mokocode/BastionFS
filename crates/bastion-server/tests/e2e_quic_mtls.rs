@@ -1711,3 +1711,184 @@ async fn e2e_hardware_attestation_prevents_spoofing() {
     qt.abort();
     ht.abort();
 }
+
+#[tokio::test]
+async fn e2e_share_quota_and_per_file_mac_labeling() {
+    let dir = tempdir().unwrap();
+    let (idp_kp, jwks) = generate_test_oidc_keypair();
+    let state = build_persisted_state(dir.path(), jwks);
+    // Set a strict 50-byte quota on defense-nord
+    state.metadata.set_share_quota("defense-nord", 50).unwrap();
+
+    let (quic_addr, auth_url, qt, ht) = spawn_server(state).await;
+
+    let alice_jwt = sign_test_id_token(
+        &idp_kp,
+        &serde_json::json!({
+            "iss": "https://auth.internal.example/application/o/bastionfs/",
+            "aud": "bastionfs",
+            "sub": "alice-sub-123",
+            "preferred_username": "alice@defense.no",
+            "groups": ["project-nord"],
+            "clearance": 3,
+            "compartments": ["nord-radar"],
+            "exp": chrono::Utc::now().timestamp() + 600,
+            "nbf": chrono::Utc::now().timestamp() - 10
+        }),
+    );
+
+    let (auth, key_pem) = exchange_oidc_token_with_csr(
+        &auth_url,
+        None,
+        "authentik-internal".into(),
+        alice_jwt,
+        "tpm-quota".into(),
+        true,
+    )
+    .await
+    .unwrap();
+
+    let client = BastionClient::connect(
+        quic_addr,
+        "localhost",
+        &auth.ca_cert_pem,
+        &auth.client_cert_pem,
+        &key_pem,
+    )
+    .await
+    .unwrap();
+
+    // 1. Write 30 bytes -> within 50-byte quota (OK)
+    client
+        .write("defense-nord", "/a.txt", 0, vec![b'A'; 30])
+        .await
+        .unwrap();
+
+    // 2. Write another 30 bytes (total 60 > 50) -> rejected with QuotaExceeded!
+    let quota_err = client
+        .write("defense-nord", "/b.txt", 0, vec![b'B'; 30])
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        quota_err,
+        ClientError::Proto(ProtoError::QuotaExceeded(_))
+    ));
+
+    // 3. Per-file MAC labeling: upgrade `/a.txt` to TopSecret (4).
+    // Alice (clearance=3) MUST immediately lose read access to `/a.txt`!
+    let labeled = client
+        .set_label(
+            "defense-nord",
+            "/a.txt",
+            Classification::TopSecret,
+            "nord-radar",
+        )
+        .await
+        .unwrap();
+    assert_eq!(labeled.classification, Classification::TopSecret);
+
+    let denied = client
+        .read("defense-nord", "/a.txt", 0, 0)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        denied,
+        ClientError::Proto(ProtoError::AccessDenied(_))
+    ));
+
+    client.close();
+    qt.abort();
+    ht.abort();
+}
+
+#[tokio::test]
+async fn e2e_auth_rate_limiting() {
+    let dir = tempdir().unwrap();
+    let (idp_kp, jwks) = generate_test_oidc_keypair();
+
+    let pki_dir = dir.path().join("pki");
+    let mk = MasterKey::load_or_generate_file(&pki_dir.join("master.key")).unwrap();
+    let keystore = SealedKeyStore::open(pki_dir.join("keystore.sealed"), mk).unwrap();
+    let ca: Arc<dyn CertificateAuthority> =
+        Arc::new(InternalCa::load_or_generate(&pki_dir, "BastionFS RL CA").unwrap());
+
+    let idp_cfg = IdpConfig {
+        name: "authentik-internal".into(),
+        kind: IdpKind::Authentik,
+        issuer: "https://auth.internal.example/application/o/bastionfs/".into(),
+        audience: "bastionfs".into(),
+        groups_claim: "groups".into(),
+        static_jwks_path: None,
+        entra_group_overage_enabled: false,
+        entra_cae_enabled: false,
+    };
+    let oidc = OidcVerifier::new(vec![idp_cfg], true).unwrap();
+    oidc.set_static_jwks("authentik-internal", jwks);
+
+    // Strict rate limit: max 2 auth exchanges per 60s per device_id
+    let state = Arc::new(
+        ServerState::new(
+            ca,
+            oidc,
+            SessionManager::new(),
+            PolicyEngine::from_cedar_src(POLICIES_CEDAR).unwrap(),
+            None,
+            Arc::new(CachedChunkStore::new(
+                LocalDiskChunkStore::new(dir.path().join("chunks")).unwrap(),
+                16,
+            )),
+            Arc::new(SqliteMetadataStore::open(dir.path().join("meta.sqlite")).unwrap()),
+            Arc::new(DirectoryStore::open(dir.path().join("directory.sqlite")).unwrap()),
+            AuditLog::open(dir.path().join("audit.sqlite")).unwrap(),
+            keystore,
+            Some(ADMIN_TOKEN.into()),
+            Some(SCIM_TOKEN.into()),
+            3600,
+        )
+        .with_auth_rate_limit(2, 60),
+    );
+    let (_quic_addr, auth_url, qt, ht) = spawn_server(state).await;
+
+    let alice_jwt = sign_test_id_token(
+        &idp_kp,
+        &serde_json::json!({
+            "iss": "https://auth.internal.example/application/o/bastionfs/",
+            "aud": "bastionfs",
+            "sub": "alice-sub-123",
+            "preferred_username": "alice@defense.no",
+            "exp": chrono::Utc::now().timestamp() + 600,
+            "nbf": chrono::Utc::now().timestamp() - 10
+        }),
+    );
+
+    let http = reqwest::Client::new();
+    let payload = serde_json::json!({
+        "idp_name": "authentik-internal",
+        "id_token": alice_jwt,
+        "device_id": "burst-client-1",
+        "device_hardware_backed": false
+    });
+
+    // First 2 requests succeed
+    for _ in 0..2 {
+        let r = http
+            .post(format!("{auth_url}/v1/auth/exchange"))
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::OK);
+    }
+
+    // 3rd request within the window MUST be rate-limited with 429 Too Many Requests
+    let third = http
+        .post(format!("{auth_url}/v1/auth/exchange"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(third.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+
+    qt.abort();
+    ht.abort();
+}

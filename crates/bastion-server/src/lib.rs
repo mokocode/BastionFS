@@ -1,5 +1,6 @@
 pub mod https;
 pub mod metrics;
+pub mod ratelimit;
 pub mod scim;
 
 use anyhow::{Result, anyhow};
@@ -32,6 +33,7 @@ use bastion_storage::{
 use chrono::Utc;
 use metrics::ServerMetrics;
 use quinn::Endpoint;
+use ratelimit::RateLimiter;
 use rustls::{RootCertStore, pki_types::CertificateDer, server::WebPkiClientVerifier};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -69,6 +71,7 @@ pub struct ServerState {
     pub scim_token: Option<String>,
     pub cert_ttl_secs: i64,
     pub metrics: ServerMetrics,
+    pub auth_rate_limiter: RateLimiter,
 }
 
 impl ServerState {
@@ -113,6 +116,7 @@ impl ServerState {
             scim_token,
             cert_ttl_secs,
             metrics: ServerMetrics::default(),
+            auth_rate_limiter: RateLimiter::new(120, 60),
         }
     }
 
@@ -129,6 +133,11 @@ impl ServerState {
     ) -> Self {
         self.require_verified_attestation = require_verified;
         self.trusted_attestation_cas_pem = trusted_attestation_cas_pem;
+        self
+    }
+
+    pub fn with_auth_rate_limit(mut self, max_requests: usize, window_secs: u64) -> Self {
+        self.auth_rate_limiter = RateLimiter::new(max_requests, window_secs);
         self
     }
 
@@ -583,6 +592,27 @@ impl ServerState {
                 }
                 buffer[write_start..write_end].copy_from_slice(&data);
 
+                // Enforce per-share storage quota when configured (`quota_bytes > 0`).
+                if let Ok(share_info) = self.metadata.get_share(&share)
+                    && share_info.quota_bytes > 0
+                {
+                    let current_usage = self.metadata.share_usage_bytes(&share).unwrap_or(0);
+                    let existing_file_size = self
+                        .metadata
+                        .stat(&share, &path)
+                        .map(|a| a.size)
+                        .unwrap_or(0);
+                    let projected = current_usage
+                        .saturating_sub(existing_file_size)
+                        .saturating_add(buffer.len() as u64);
+                    if projected > share_info.quota_bytes {
+                        return FsResponse::Error(ProtoError::QuotaExceeded(format!(
+                            "share '{share}' quota {} bytes exceeded (projected {} bytes)",
+                            share_info.quota_bytes, projected
+                        )));
+                    }
+                }
+
                 // Split into encrypted content-addressed chunks using the latest share KEK.
                 let mut chunk_refs = Vec::new();
                 let mut pos = 0usize;
@@ -719,6 +749,27 @@ impl ServerState {
                     return FsResponse::Error(e);
                 }
                 match self.metadata.restore_version(&share, &path, version) {
+                    Ok(attr) => FsResponse::Attr(attr),
+                    Err(e) => FsResponse::Error(Self::map_storage_err(e)),
+                }
+            }
+            FsRequest::SetLabel {
+                share,
+                path,
+                classification,
+                compartment,
+            } => {
+                let resource = match self.resource_for_existing_or_share(&share, &path) {
+                    Ok(r) => r,
+                    Err(e) => return FsResponse::Error(e),
+                };
+                if let Err(e) = self.check_policy_and_audit(session, "write", &resource) {
+                    return FsResponse::Error(e);
+                }
+                match self
+                    .metadata
+                    .set_label(&share, &path, classification, &compartment)
+                {
                     Ok(attr) => FsResponse::Attr(attr),
                     Err(e) => FsResponse::Error(Self::map_storage_err(e)),
                 }
@@ -883,6 +934,12 @@ async fn auth_exchange_handler(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<AuthExchangeRequest>,
 ) -> Result<Json<AuthExchangeResponse>, (StatusCode, String)> {
+    if !state.auth_rate_limiter.allow(&req.device_id) {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate limit exceeded on /v1/auth/exchange".into(),
+        ));
+    }
     let identity = match state
         .oidc
         .verify_id_token(&req.idp_name, &req.id_token)

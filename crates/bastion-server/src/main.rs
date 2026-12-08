@@ -90,6 +90,9 @@ pub struct ShareSection {
     pub classification: i64,
     #[serde(default)]
     pub compartment: String,
+    /// Optional per-share storage quota in bytes (0 = unlimited).
+    #[serde(default)]
+    pub quota_bytes: u64,
 }
 
 #[tokio::main]
@@ -104,7 +107,7 @@ async fn main() -> Result<()> {
         .nth(1)
         .unwrap_or_else(|| "config/server.example.toml".to_string());
 
-    info!(%config_path, "Starting BastionFS Server (v0.9)");
+    info!(%config_path, "Starting BastionFS Server (v1.0.0)");
 
     let raw = std::fs::read_to_string(&config_path)?;
     let cfg: ServerConfigFile = toml::from_str(&raw)?;
@@ -209,6 +212,9 @@ async fn main() -> Result<()> {
                 Classification::from_i64(sh.classification),
                 &sh.compartment,
             )?;
+            if sh.quota_bytes > 0 {
+                state.metadata.set_share_quota(&sh.name, sh.quota_bytes)?;
+            }
         }
     }
 
@@ -216,6 +222,7 @@ async fn main() -> Result<()> {
     let http_addr: SocketAddr = cfg.server.listen_auth_http.parse()?;
 
     let endpoint = bind_quic_endpoint(&state, quic_addr, &["localhost".into()])?;
+    let endpoint_for_shutdown = endpoint.clone();
     let router = build_auth_router(state.clone());
     let listener = tokio::net::TcpListener::bind(http_addr).await?;
 
@@ -236,13 +243,44 @@ async fn main() -> Result<()> {
         tokio::select! {
             _ = serve_quic(state.clone(), endpoint) => {},
             res = serve_https(listener, tls_cfg, router) => { res?; },
+            _ = shutdown_signal() => {
+                info!("Shutdown signal received; draining QUIC connections...");
+                endpoint_for_shutdown.close(0u32.into(), b"server shutting down");
+            }
         }
     } else {
         tokio::select! {
             _ = serve_quic(state.clone(), endpoint) => {},
             res = axum::serve(listener, router) => { res?; },
+            _ = shutdown_signal() => {
+                info!("Shutdown signal received; draining QUIC connections...");
+                endpoint_for_shutdown.close(0u32.into(), b"server shutting down");
+            }
         }
     }
 
     Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
 }

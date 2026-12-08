@@ -11,6 +11,8 @@ pub struct ShareInfo {
     pub name: String,
     pub default_classification: Classification,
     pub default_compartment: String,
+    /// Optional per-share storage quota in bytes (`0` = unlimited).
+    pub quota_bytes: u64,
 }
 
 /// Pluggable metadata store trait (implemented by `SqliteMetadataStore`; ready for PostgreSQL HA).
@@ -52,6 +54,15 @@ pub trait MetadataStore: Send + Sync {
         share: &str,
         raw_path: &str,
         version: u64,
+    ) -> Result<FileAttr, StorageError>;
+    fn set_share_quota(&self, share: &str, quota_bytes: u64) -> Result<(), StorageError>;
+    fn share_usage_bytes(&self, share: &str) -> Result<u64, StorageError>;
+    fn set_label(
+        &self,
+        share: &str,
+        raw_path: &str,
+        classification: Classification,
+        compartment: &str,
     ) -> Result<FileAttr, StorageError>;
     fn all_referenced_chunk_hashes(&self) -> Result<HashSet<String>, StorageError>;
 }
@@ -110,7 +121,8 @@ impl SqliteMetadataStore {
             "CREATE TABLE IF NOT EXISTS shares (
                 name TEXT PRIMARY KEY,
                 default_classification INTEGER NOT NULL,
-                default_compartment TEXT NOT NULL
+                default_compartment TEXT NOT NULL,
+                quota_bytes INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS entries (
@@ -148,6 +160,11 @@ impl SqliteMetadataStore {
                 PRIMARY KEY (inode, version)
             );",
         )?;
+        // Backward-compatible migration for existing SQLite databases created prior to v1.0
+        let _ = conn.execute(
+            "ALTER TABLE shares ADD COLUMN quota_bytes INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -176,19 +193,21 @@ impl SqliteMetadataStore {
             name: name.to_string(),
             default_classification,
             default_compartment: default_compartment.to_string(),
+            quota_bytes: 0,
         })
     }
 
     pub fn list_shares(&self) -> Result<Vec<ShareInfo>, StorageError> {
         let conn = self.conn.lock().expect("metadata lock poisoned");
         let mut stmt = conn.prepare(
-            "SELECT name, default_classification, default_compartment FROM shares ORDER BY name ASC",
+            "SELECT name, default_classification, default_compartment, quota_bytes FROM shares ORDER BY name ASC",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(ShareInfo {
                 name: row.get(0)?,
                 default_classification: Classification::from_i64(row.get(1)?),
                 default_compartment: row.get(2)?,
+                quota_bytes: row.get::<_, i64>(3)?.max(0) as u64,
             })
         })?;
         let mut out = Vec::new();
@@ -201,13 +220,14 @@ impl SqliteMetadataStore {
     pub fn get_share(&self, name: &str) -> Result<ShareInfo, StorageError> {
         let conn = self.conn.lock().expect("metadata lock poisoned");
         conn.query_row(
-            "SELECT name, default_classification, default_compartment FROM shares WHERE name = ?1",
+            "SELECT name, default_classification, default_compartment, quota_bytes FROM shares WHERE name = ?1",
             params![name],
             |row| {
                 Ok(ShareInfo {
                     name: row.get(0)?,
                     default_classification: Classification::from_i64(row.get(1)?),
                     default_compartment: row.get(2)?,
+                    quota_bytes: row.get::<_, i64>(3)?.max(0) as u64,
                 })
             },
         )
@@ -601,6 +621,58 @@ impl SqliteMetadataStore {
         self.put_file_chunks(share, raw_path, total_size, &chunks)
     }
 
+    /// Configures a per-share storage quota in bytes (`0` = unlimited).
+    pub fn set_share_quota(&self, share: &str, quota_bytes: u64) -> Result<(), StorageError> {
+        let conn = self.conn.lock().expect("metadata lock poisoned");
+        let updated = conn.execute(
+            "UPDATE shares SET quota_bytes = ?1 WHERE name = ?2",
+            params![quota_bytes as i64, share],
+        )?;
+        if updated == 0 {
+            return Err(StorageError::NotFound(format!("share '{share}'")));
+        }
+        Ok(())
+    }
+
+    /// Returns total logical file bytes currently stored in `share`.
+    pub fn share_usage_bytes(&self, share: &str) -> Result<u64, StorageError> {
+        let conn = self.conn.lock().expect("metadata lock poisoned");
+        let total: i64 = conn.query_row(
+            "SELECT COALESCE(SUM(size), 0) FROM entries WHERE share = ?1 AND kind = 'file'",
+            params![share],
+            |r| r.get(0),
+        )?;
+        Ok(total.max(0) as u64)
+    }
+
+    /// Updates a specific file or directory's MAC security classification and compartment label.
+    pub fn set_label(
+        &self,
+        share: &str,
+        raw_path: &str,
+        classification: Classification,
+        compartment: &str,
+    ) -> Result<FileAttr, StorageError> {
+        let path = normalize_path(raw_path)?;
+        let conn = self.conn.lock().expect("metadata lock poisoned");
+        let now = Utc::now().to_rfc3339();
+        let updated = conn.execute(
+            "UPDATE entries SET classification = ?1, compartment = ?2, modified_at = ?3
+             WHERE share = ?4 AND path = ?5",
+            params![classification.as_i64(), compartment, now, share, path],
+        )?;
+        if updated == 0 {
+            return Err(StorageError::NotFound(format!("{share}:{path}")));
+        }
+        conn.query_row(
+            "SELECT inode, share, path, kind, size, version, classification, compartment, created_at, modified_at
+             FROM entries WHERE share = ?1 AND path = ?2",
+            params![share, path],
+            Self::row_to_attr,
+        )
+        .map_err(StorageError::from)
+    }
+
     /// Returns the set of every chunk hash referenced by any active file OR retained file version.
     /// Used by Garbage Collection so live files and historical snapshots are NEVER purged.
     pub fn all_referenced_chunk_hashes(&self) -> Result<HashSet<String>, StorageError> {
@@ -693,6 +765,21 @@ impl MetadataStore for SqliteMetadataStore {
         version: u64,
     ) -> Result<FileAttr, StorageError> {
         SqliteMetadataStore::restore_version(self, share, raw_path, version)
+    }
+    fn set_share_quota(&self, share: &str, quota_bytes: u64) -> Result<(), StorageError> {
+        SqliteMetadataStore::set_share_quota(self, share, quota_bytes)
+    }
+    fn share_usage_bytes(&self, share: &str) -> Result<u64, StorageError> {
+        SqliteMetadataStore::share_usage_bytes(self, share)
+    }
+    fn set_label(
+        &self,
+        share: &str,
+        raw_path: &str,
+        classification: Classification,
+        compartment: &str,
+    ) -> Result<FileAttr, StorageError> {
+        SqliteMetadataStore::set_label(self, share, raw_path, classification, compartment)
     }
     fn all_referenced_chunk_hashes(&self) -> Result<HashSet<String>, StorageError> {
         SqliteMetadataStore::all_referenced_chunk_hashes(self)
