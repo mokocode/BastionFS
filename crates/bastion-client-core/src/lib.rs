@@ -12,7 +12,7 @@ use bastion_proto::{
     ALPN_BASTIONFS_V1, AuditVerifyResponse, AuthExchangeRequest, AuthExchangeResponse,
     Classification, FileAttr, FileVersion, FsRequest, FsResponse, GcReport, ProtoError,
     ReloadPolicyRequest, RevokeRequest, RevokeResponse, RotateKekRequest, RotateKekResponse,
-    read_frame, write_frame,
+    read_fs_response, write_fs_request,
 };
 use chrono::{DateTime, Utc};
 use quinn::{Connection, Endpoint};
@@ -458,12 +458,52 @@ impl BastionClient {
             .await
             .map_err(|e| ClientError::Transport(e.to_string()))?;
 
-        write_frame(&mut send, &req).await?;
+        write_fs_request(&mut send, &req).await?;
         send.finish()
             .map_err(|e| ClientError::Transport(e.to_string()))?;
 
-        let resp: FsResponse = read_frame(&mut recv).await?;
+        let resp: FsResponse = read_fs_response(&mut recv).await?;
         Ok(resp)
+    }
+
+    /// Streams an arbitrarily large file upload in 4 MiB binary-framed QUIC chunks.
+    /// Every chunk is independently authorized and revocation-checked on the server.
+    pub async fn write_all(
+        &self,
+        share: &str,
+        path: &str,
+        data: &[u8],
+    ) -> Result<(u64, u64), ClientError> {
+        const STREAM_CHUNK: usize = 4 * 1024 * 1024;
+        if data.is_empty() {
+            return self.write(share, path, 0, Vec::new()).await;
+        }
+        let mut offset = 0u64;
+        let mut last_ver = 1u64;
+        for slice in data.chunks(STREAM_CHUNK) {
+            let (_, ver) = self.write(share, path, offset, slice.to_vec()).await?;
+            offset += slice.len() as u64;
+            last_ver = ver;
+        }
+        Ok((offset, last_ver))
+    }
+
+    /// Streams an arbitrarily large file download in 4 MiB binary-framed QUIC chunks.
+    /// Every chunk is independently authorized and revocation-checked on the server.
+    pub async fn read_all(&self, share: &str, path: &str) -> Result<Vec<u8>, ClientError> {
+        const STREAM_CHUNK: u32 = 4 * 1024 * 1024;
+        let attr = self.stat(share, path).await?;
+        let mut out = Vec::with_capacity(attr.size as usize);
+        let mut offset = 0u64;
+        while offset < attr.size {
+            let chunk = self.read(share, path, offset, STREAM_CHUNK).await?;
+            if chunk.is_empty() {
+                break;
+            }
+            offset += chunk.len() as u64;
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out)
     }
 
     pub async fn who_am_i(&self) -> Result<FsResponse, ClientError> {

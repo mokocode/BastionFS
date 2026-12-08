@@ -9,6 +9,9 @@ pub const ALPN_BASTIONFS_V1: &[u8] = b"bastionfs/1";
 /// Maximum wire frame size (16 MiB) to protect against OOM DoS.
 pub const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
 
+/// Maximum metadata header size (1 MiB) for binary-framed requests/responses.
+pub const MAX_HEADER_SIZE: usize = 1024 * 1024;
+
 /// Security classification levels (maps cleanly to NATO / government clearance levels).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[repr(u8)]
@@ -332,4 +335,173 @@ where
         .await
         .map_err(|e| ProtoError::Frame(e.to_string()))?;
     serde_json::from_slice(&buf).map_err(|e| ProtoError::Frame(e.to_string()))
+}
+
+/// Writes an `FsRequest` using zero-bloat binary framing:
+/// `[u32 header_len][JSON header (empty data)][u32 blob_len][raw binary bytes]`.
+/// Eliminates ~3.5x JSON integer-array inflation on file writes while keeping strict bounds.
+pub async fn write_fs_request<W>(writer: &mut W, req: &FsRequest) -> Result<(), ProtoError>
+where
+    W: AsyncWrite + Unpin,
+{
+    let (header_bytes, blob): (Vec<u8>, &[u8]) = match req {
+        FsRequest::Write {
+            share,
+            path,
+            offset,
+            data,
+        } => {
+            let hdr = FsRequest::Write {
+                share: share.clone(),
+                path: path.clone(),
+                offset: *offset,
+                data: Vec::new(),
+            };
+            (
+                serde_json::to_vec(&hdr).map_err(|e| ProtoError::Frame(e.to_string()))?,
+                data.as_slice(),
+            )
+        }
+        other => (
+            serde_json::to_vec(other).map_err(|e| ProtoError::Frame(e.to_string()))?,
+            &[],
+        ),
+    };
+
+    write_header_and_blob(writer, &header_bytes, blob).await
+}
+
+/// Reads an `FsRequest` framed by `write_fs_request`.
+pub async fn read_fs_request<R>(reader: &mut R) -> Result<FsRequest, ProtoError>
+where
+    R: AsyncRead + Unpin,
+{
+    let (header_bytes, blob) = read_header_and_blob(reader).await?;
+    let mut req: FsRequest =
+        serde_json::from_slice(&header_bytes).map_err(|e| ProtoError::Frame(e.to_string()))?;
+    if let FsRequest::Write { ref mut data, .. } = req {
+        *data = blob;
+    }
+    Ok(req)
+}
+
+/// Writes an `FsResponse` using zero-bloat binary framing for `FsResponse::Data`.
+pub async fn write_fs_response<W>(writer: &mut W, resp: &FsResponse) -> Result<(), ProtoError>
+where
+    W: AsyncWrite + Unpin,
+{
+    let (header_bytes, blob): (Vec<u8>, &[u8]) = match resp {
+        FsResponse::Data(bytes) => (
+            serde_json::to_vec(&FsResponse::Data(Vec::new()))
+                .map_err(|e| ProtoError::Frame(e.to_string()))?,
+            bytes.as_slice(),
+        ),
+        other => (
+            serde_json::to_vec(other).map_err(|e| ProtoError::Frame(e.to_string()))?,
+            &[],
+        ),
+    };
+
+    write_header_and_blob(writer, &header_bytes, blob).await
+}
+
+/// Reads an `FsResponse` framed by `write_fs_response`.
+pub async fn read_fs_response<R>(reader: &mut R) -> Result<FsResponse, ProtoError>
+where
+    R: AsyncRead + Unpin,
+{
+    let (header_bytes, blob) = read_header_and_blob(reader).await?;
+    let mut resp: FsResponse =
+        serde_json::from_slice(&header_bytes).map_err(|e| ProtoError::Frame(e.to_string()))?;
+    if let FsResponse::Data(ref mut bytes) = resp {
+        *bytes = blob;
+    }
+    Ok(resp)
+}
+
+async fn write_header_and_blob<W>(
+    writer: &mut W,
+    header: &[u8],
+    blob: &[u8],
+) -> Result<(), ProtoError>
+where
+    W: AsyncWrite + Unpin,
+{
+    if header.len() > MAX_HEADER_SIZE {
+        return Err(ProtoError::Frame(format!(
+            "header exceeds max size ({} > {MAX_HEADER_SIZE})",
+            header.len()
+        )));
+    }
+    if blob.len() > MAX_FRAME_SIZE {
+        return Err(ProtoError::Frame(format!(
+            "binary payload exceeds max size ({} > {MAX_FRAME_SIZE})",
+            blob.len()
+        )));
+    }
+    writer
+        .write_all(&(header.len() as u32).to_be_bytes())
+        .await
+        .map_err(|e| ProtoError::Frame(e.to_string()))?;
+    writer
+        .write_all(header)
+        .await
+        .map_err(|e| ProtoError::Frame(e.to_string()))?;
+    writer
+        .write_all(&(blob.len() as u32).to_be_bytes())
+        .await
+        .map_err(|e| ProtoError::Frame(e.to_string()))?;
+    if !blob.is_empty() {
+        writer
+            .write_all(blob)
+            .await
+            .map_err(|e| ProtoError::Frame(e.to_string()))?;
+    }
+    writer
+        .flush()
+        .await
+        .map_err(|e| ProtoError::Frame(e.to_string()))?;
+    Ok(())
+}
+
+async fn read_header_and_blob<R>(reader: &mut R) -> Result<(Vec<u8>, Vec<u8>), ProtoError>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut hlen_buf = [0u8; 4];
+    reader
+        .read_exact(&mut hlen_buf)
+        .await
+        .map_err(|e| ProtoError::Frame(e.to_string()))?;
+    let hlen = u32::from_be_bytes(hlen_buf) as usize;
+    if hlen > MAX_HEADER_SIZE {
+        return Err(ProtoError::Frame(format!(
+            "incoming header exceeds max size ({hlen} > {MAX_HEADER_SIZE})"
+        )));
+    }
+    let mut header = vec![0u8; hlen];
+    reader
+        .read_exact(&mut header)
+        .await
+        .map_err(|e| ProtoError::Frame(e.to_string()))?;
+
+    let mut blen_buf = [0u8; 4];
+    reader
+        .read_exact(&mut blen_buf)
+        .await
+        .map_err(|e| ProtoError::Frame(e.to_string()))?;
+    let blen = u32::from_be_bytes(blen_buf) as usize;
+    if blen > MAX_FRAME_SIZE {
+        return Err(ProtoError::Frame(format!(
+            "incoming binary payload exceeds max size ({blen} > {MAX_FRAME_SIZE})"
+        )));
+    }
+    let mut blob = vec![0u8; blen];
+    if blen > 0 {
+        reader
+            .read_exact(&mut blob)
+            .await
+            .map_err(|e| ProtoError::Frame(e.to_string()))?;
+    }
+    Ok((header, blob))
 }

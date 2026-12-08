@@ -1892,3 +1892,119 @@ async fn e2e_auth_rate_limiting() {
     qt.abort();
     ht.abort();
 }
+
+#[tokio::test]
+async fn e2e_binary_framing_chunk_range_read_and_cow_write() {
+    let dir = tempdir().unwrap();
+    let (idp_kp, jwks) = generate_test_oidc_keypair();
+    let state = build_persisted_state(dir.path(), jwks);
+    let (quic_addr, auth_url, qt, ht) = spawn_server(state.clone()).await;
+
+    let alice_jwt = sign_test_id_token(
+        &idp_kp,
+        &serde_json::json!({
+            "iss": "https://auth.internal.example/application/o/bastionfs/",
+            "aud": "bastionfs",
+            "sub": "alice-sub-123",
+            "preferred_username": "alice@defense.no",
+            "groups": ["project-nord"],
+            "clearance": 3,
+            "compartments": ["nord-radar"],
+            "exp": chrono::Utc::now().timestamp() + 600,
+            "nbf": chrono::Utc::now().timestamp() - 10
+        }),
+    );
+
+    let (auth, key_pem) = exchange_oidc_token_with_csr(
+        &auth_url,
+        None,
+        "authentik-internal".into(),
+        alice_jwt,
+        "tpm-perf".into(),
+        true,
+    )
+    .await
+    .unwrap();
+
+    let client = BastionClient::connect(
+        quic_addr,
+        "localhost",
+        &auth.ca_cert_pem,
+        &auth.client_cert_pem,
+        &key_pem,
+    )
+    .await
+    .unwrap();
+
+    // 1. Write a 3.5 MiB multi-chunk file (4 encrypted 1 MiB chunks) via binary-framed QUIC
+    let total_size = 3 * 1024 * 1024 + 512 * 1024;
+    let original: Vec<u8> = (0..total_size).map(|i| (i % 251) as u8).collect();
+    let (written, v1) = client
+        .write_all("defense-nord", "/big.bin", &original)
+        .await
+        .unwrap();
+    assert_eq!(written, total_size as u64);
+    assert_eq!(v1, 1);
+
+    // Record chunk hashes before partial patch
+    let (_, chunks_v1) = state
+        .metadata
+        .get_file_chunks("defense-nord", "/big.bin")
+        .unwrap();
+    assert_eq!(chunks_v1.len(), 4);
+
+    // 2. Chunk-range read spanning the boundary between chunk 1 and chunk 2
+    let boundary_off = (2 * 1024 * 1024 - 64) as u64;
+    let slice = client
+        .read("defense-nord", "/big.bin", boundary_off, 128)
+        .await
+        .unwrap();
+    assert_eq!(
+        slice,
+        &original[boundary_off as usize..boundary_off as usize + 128]
+    );
+
+    // 3. Copy-on-Write partial write strictly inside chunk 1 (offset 1.5 MiB)
+    let patch_off = (1024 * 1024 + 512 * 1024) as u64;
+    let patch_bytes = b"PATCHED-CHUNK-1-WITH-FRESH-DEK".to_vec();
+    client
+        .write("defense-nord", "/big.bin", patch_off, patch_bytes.clone())
+        .await
+        .unwrap();
+
+    let (_, chunks_v2) = state
+        .metadata
+        .get_file_chunks("defense-nord", "/big.bin")
+        .unwrap();
+    assert_eq!(chunks_v2.len(), 4);
+    // Unmodified chunks 0, 2, 3 MUST keep their exact immutable chunk hashes (true CoW!)
+    assert_eq!(chunks_v2[0].chunk_hash, chunks_v1[0].chunk_hash);
+    assert_eq!(chunks_v2[2].chunk_hash, chunks_v1[2].chunk_hash);
+    assert_eq!(chunks_v2[3].chunk_hash, chunks_v1[3].chunk_hash);
+    // Modified chunk 1 MUST have a brand-new encrypted chunk hash (fresh DEK + nonce)
+    assert_ne!(chunks_v2[1].chunk_hash, chunks_v1[1].chunk_hash);
+
+    // Verify patched bytes read back cleanly
+    let read_patch = client
+        .read(
+            "defense-nord",
+            "/big.bin",
+            patch_off,
+            patch_bytes.len() as u32,
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_patch, patch_bytes);
+
+    // 4. Immutable version rollback to v1 restores the exact original 3.5 MiB file
+    client
+        .restore_version("defense-nord", "/big.bin", 1)
+        .await
+        .unwrap();
+    let restored = client.read_all("defense-nord", "/big.bin").await.unwrap();
+    assert_eq!(restored, original);
+
+    client.close();
+    qt.abort();
+    ht.abort();
+}

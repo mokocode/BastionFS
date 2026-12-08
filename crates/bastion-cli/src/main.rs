@@ -381,13 +381,13 @@ async fn main() -> Result<()> {
         } => {
             let data = std::fs::read(local_file)?;
             let client = connect_client(&cli, &session_path).await?;
-            let (bytes, version) = client.write(share, remote_path, 0, data).await?;
+            let (bytes, version) = client.write_all(share, remote_path, &data).await?;
             println!("Wrote {bytes} bytes to {share}:{remote_path} (version={version})");
             client.close();
         }
         Commands::Read { share, remote_path } => {
             let client = connect_client(&cli, &session_path).await?;
-            let data = client.read(share, remote_path, 0, 0).await?;
+            let data = client.read_all(share, remote_path).await?;
             std::io::stdout().write_all(&data)?;
             client.close();
         }
@@ -593,7 +593,7 @@ async fn push_dir_recursive(
                 stack.push((path, remote_child));
             } else if path.is_file() {
                 let data = std::fs::read(&path)?;
-                client.write(share, &remote_child, 0, data).await?;
+                client.write_all(share, &remote_child, &data).await?;
                 uploaded += 1;
             }
         }
@@ -621,7 +621,7 @@ async fn pull_dir_recursive(
                     stack.push((entry.path, local_child));
                 }
                 EntryKind::File => {
-                    let data = client.read(share, &entry.path, 0, 0).await?;
+                    let data = client.read_all(share, &entry.path).await?;
                     std::fs::write(&local_child, &data)?;
                     downloaded += 1;
                 }

@@ -25,7 +25,8 @@ use bastion_policy::{EvalContext, PolicyEngine, PrincipalAttrs, ResourceAttrs};
 use bastion_proto::{
     ALPN_BASTIONFS_V1, AuditVerifyResponse, AuthExchangeRequest, AuthExchangeResponse, ChunkRef,
     Classification, FsRequest, FsResponse, GcReport, ProtoError, ReloadPolicyRequest,
-    RevokeRequest, RevokeResponse, RotateKekRequest, RotateKekResponse, read_frame, write_frame,
+    RevokeRequest, RevokeResponse, RotateKekRequest, RotateKekResponse, read_fs_request,
+    write_fs_response,
 };
 use bastion_storage::{
     AuditEvent, AuditLog, ChunkStore, IdentityDirectory, MetadataStore, StorageError,
@@ -418,30 +419,81 @@ impl ServerState {
         })
     }
 
-    async fn read_full_plaintext(
+    async fn decrypt_single_chunk(
+        &self,
+        share: &str,
+        chunk_hash: &str,
+    ) -> Result<Vec<u8>, ProtoError> {
+        let encrypted = self
+            .chunks
+            .get_chunk(chunk_hash)
+            .await
+            .map_err(Self::map_storage_err)?;
+        let ks = self.keystore.read().expect("keystore lock poisoned");
+        let kek = ks.get_kek(share, encrypted.key_version).ok_or_else(|| {
+            ProtoError::Internal(format!(
+                "missing KEK v{} for share '{share}'",
+                encrypted.key_version
+            ))
+        })?;
+        EnvelopeCipher::decrypt_chunk(kek, share, &encrypted)
+            .map_err(|e| ProtoError::Internal(e.to_string()))
+    }
+
+    async fn encrypt_and_store_chunk(
+        &self,
+        share: &str,
+        plaintext: &[u8],
+    ) -> Result<String, ProtoError> {
+        let encrypted = {
+            let ks = self.keystore.read().expect("keystore lock poisoned");
+            let kek = ks
+                .latest_kek(share)
+                .ok_or_else(|| ProtoError::Internal(format!("missing KEK for share '{share}'")))?;
+            EnvelopeCipher::encrypt_chunk(kek, share, plaintext)
+                .map_err(|e| ProtoError::Internal(e.to_string()))?
+        };
+        self.chunks
+            .put_chunk(&encrypted)
+            .await
+            .map_err(Self::map_storage_err)
+    }
+
+    /// Chunk-range read: only fetches and AES-256-GCM decrypts the 1 MiB chunk(s)
+    /// overlapping `[offset .. offset + len]`. Full authentication tag verification is preserved.
+    async fn read_range_plaintext(
         &self,
         share: &str,
         chunks: &[ChunkRef],
+        offset: u64,
+        len: u32,
     ) -> Result<Vec<u8>, ProtoError> {
-        let mut out = Vec::new();
+        let total_len: u64 = chunks
+            .iter()
+            .map(|c| c.offset + c.plaintext_len as u64)
+            .max()
+            .unwrap_or(0);
+        let start = offset.min(total_len);
+        let end = if len == 0 {
+            total_len
+        } else {
+            start.saturating_add(len as u64).min(total_len)
+        };
+        if start >= end {
+            return Ok(Vec::new());
+        }
+
+        let mut out = Vec::with_capacity((end - start) as usize);
         for cref in chunks {
-            let encrypted = self
-                .chunks
-                .get_chunk(&cref.chunk_hash)
-                .await
-                .map_err(Self::map_storage_err)?;
-            let plain = {
-                let ks = self.keystore.read().expect("keystore lock poisoned");
-                let kek = ks.get_kek(share, encrypted.key_version).ok_or_else(|| {
-                    ProtoError::Internal(format!(
-                        "missing KEK v{} for share '{share}'",
-                        encrypted.key_version
-                    ))
-                })?;
-                EnvelopeCipher::decrypt_chunk(kek, share, &encrypted)
-                    .map_err(|e| ProtoError::Internal(e.to_string()))?
-            };
-            out.extend_from_slice(&plain);
+            let chunk_start = cref.offset;
+            let chunk_end = chunk_start + cref.plaintext_len as u64;
+            if chunk_end <= start || chunk_start >= end {
+                continue;
+            }
+            let plain = self.decrypt_single_chunk(share, &cref.chunk_hash).await?;
+            let rel_start = start.saturating_sub(chunk_start) as usize;
+            let rel_end = (end.min(chunk_end) - chunk_start) as usize;
+            out.extend_from_slice(&plain[rel_start..rel_end.min(plain.len())]);
         }
         Ok(out)
     }
@@ -539,17 +591,13 @@ impl ServerState {
                     Ok(v) => v,
                     Err(e) => return FsResponse::Error(Self::map_storage_err(e)),
                 };
-                let plaintext = match self.read_full_plaintext(&share, &chunks).await {
+                let slice = match self
+                    .read_range_plaintext(&share, &chunks, offset, len)
+                    .await
+                {
                     Ok(p) => p,
                     Err(e) => return FsResponse::Error(e),
                 };
-                let start = (offset as usize).min(plaintext.len());
-                let end = if len == 0 {
-                    plaintext.len()
-                } else {
-                    start.saturating_add(len as usize).min(plaintext.len())
-                };
-                let slice = plaintext[start..end].to_vec();
                 self.metrics
                     .bytes_read
                     .fetch_add(slice.len() as u64, Ordering::Relaxed);
@@ -569,28 +617,24 @@ impl ServerState {
                     return FsResponse::Error(e);
                 }
 
-                // If writing at an offset into an existing file, splice cleanly.
-                let mut buffer = if offset > 0 {
+                // Load existing chunks ONLY when patching/appending at `offset > 0` (chunk-level CoW).
+                let (existing_chunks, existing_len) = if offset > 0 {
                     match self.metadata.get_file_chunks(&share, &path) {
-                        Ok((_, existing_chunks)) => {
-                            match self.read_full_plaintext(&share, &existing_chunks).await {
-                                Ok(buf) => buf,
-                                Err(e) => return FsResponse::Error(e),
-                            }
-                        }
-                        Err(StorageError::NotFound(_)) => Vec::new(),
+                        Ok((attr, chunks)) => (chunks, attr.size),
+                        Err(StorageError::NotFound(_)) => (Vec::new(), 0),
                         Err(e) => return FsResponse::Error(Self::map_storage_err(e)),
                     }
                 } else {
-                    Vec::new()
+                    (Vec::new(), 0)
                 };
 
-                let write_start = offset as usize;
-                let write_end = write_start + data.len();
-                if buffer.len() < write_end {
-                    buffer.resize(write_end, 0);
-                }
-                buffer[write_start..write_end].copy_from_slice(&data);
+                let write_start = offset;
+                let write_end = write_start + data.len() as u64;
+                let new_total_size = if offset == 0 {
+                    write_end
+                } else {
+                    existing_len.max(write_end)
+                };
 
                 // Enforce per-share storage quota when configured (`quota_bytes > 0`).
                 if let Ok(share_info) = self.metadata.get_share(&share)
@@ -604,7 +648,7 @@ impl ServerState {
                         .unwrap_or(0);
                     let projected = current_usage
                         .saturating_sub(existing_file_size)
-                        .saturating_add(buffer.len() as u64);
+                        .saturating_add(new_total_size);
                     if projected > share_info.quota_bytes {
                         return FsResponse::Error(ProtoError::QuotaExceeded(format!(
                             "share '{share}' quota {} bytes exceeded (projected {} bytes)",
@@ -613,42 +657,65 @@ impl ServerState {
                     }
                 }
 
-                // Split into encrypted content-addressed chunks using the latest share KEK.
-                let mut chunk_refs = Vec::new();
-                let mut pos = 0usize;
-                for slice in buffer.chunks(CHUNK_SIZE) {
-                    let encrypted = {
-                        let ks = self.keystore.read().expect("keystore lock poisoned");
-                        let kek = match ks.latest_kek(&share) {
-                            Some(k) => k,
-                            None => {
-                                return FsResponse::Error(ProtoError::Internal(format!(
-                                    "missing KEK for share '{share}'"
-                                )));
-                            }
-                        };
-                        match EnvelopeCipher::encrypt_chunk(kek, &share, slice) {
-                            Ok(c) => c,
-                            Err(e) => {
-                                return FsResponse::Error(ProtoError::Internal(e.to_string()));
-                            }
-                        }
+                // Chunk-level Copy-on-Write:
+                // - Unmodified 1 MiB chunks are reused directly by their immutable `ChunkRef`.
+                // - Only overlapping 1 MiB chunks are decrypted/patched and re-encrypted with a fresh DEK + nonce.
+                let chunk_sz = CHUNK_SIZE as u64;
+                let num_chunks = new_total_size.div_ceil(chunk_sz);
+                let mut chunk_refs = Vec::with_capacity(num_chunks as usize);
+
+                for idx in 0..num_chunks {
+                    let c_start = idx * chunk_sz;
+                    let c_end = ((idx + 1) * chunk_sz).min(new_total_size);
+                    let c_len = (c_end - c_start) as usize;
+                    let existing_ref = existing_chunks.iter().find(|c| c.offset == c_start);
+
+                    let overlaps_write = write_start < c_end && write_end > c_start;
+                    if !overlaps_write
+                        && let Some(cref) = existing_ref
+                        && cref.plaintext_len as usize == c_len
+                    {
+                        chunk_refs.push(cref.clone());
+                        continue;
+                    }
+
+                    // Build the new chunk plaintext (start from existing chunk or zeros)
+                    let mut chunk_buf = if let Some(cref) = existing_ref {
+                        let mut old =
+                            match self.decrypt_single_chunk(&share, &cref.chunk_hash).await {
+                                Ok(p) => p,
+                                Err(e) => return FsResponse::Error(e),
+                            };
+                        old.resize(c_len, 0);
+                        old
+                    } else {
+                        vec![0u8; c_len]
                     };
-                    let hash = match self.chunks.put_chunk(&encrypted).await {
+
+                    if overlaps_write {
+                        let copy_start = write_start.max(c_start);
+                        let copy_end = write_end.min(c_end);
+                        let dst_start = (copy_start - c_start) as usize;
+                        let src_start = (copy_start - write_start) as usize;
+                        let copy_len = (copy_end - copy_start) as usize;
+                        chunk_buf[dst_start..dst_start + copy_len]
+                            .copy_from_slice(&data[src_start..src_start + copy_len]);
+                    }
+
+                    let hash = match self.encrypt_and_store_chunk(&share, &chunk_buf).await {
                         Ok(h) => h,
-                        Err(e) => return FsResponse::Error(Self::map_storage_err(e)),
+                        Err(e) => return FsResponse::Error(e),
                     };
                     chunk_refs.push(ChunkRef {
                         chunk_hash: hash,
-                        offset: pos as u64,
-                        plaintext_len: slice.len() as u32,
+                        offset: c_start,
+                        plaintext_len: c_len as u32,
                     });
-                    pos += slice.len();
                 }
 
                 match self
                     .metadata
-                    .put_file_chunks(&share, &path, buffer.len() as u64, &chunk_refs)
+                    .put_file_chunks(&share, &path, new_total_size, &chunk_refs)
                 {
                     Ok(attr) => {
                         self.metrics
@@ -720,17 +787,13 @@ impl ServerState {
                     Ok(v) => v,
                     Err(e) => return FsResponse::Error(Self::map_storage_err(e)),
                 };
-                let plaintext = match self.read_full_plaintext(&share, &chunks).await {
+                let slice = match self
+                    .read_range_plaintext(&share, &chunks, offset, len)
+                    .await
+                {
                     Ok(p) => p,
                     Err(e) => return FsResponse::Error(e),
                 };
-                let start = (offset as usize).min(plaintext.len());
-                let end = if len == 0 {
-                    plaintext.len()
-                } else {
-                    start.saturating_add(len as usize).min(plaintext.len())
-                };
-                let slice = plaintext[start..end].to_vec();
                 self.metrics
                     .bytes_read
                     .fetch_add(slice.len() as u64, Ordering::Relaxed);
@@ -814,10 +877,10 @@ pub async fn serve_quic(state: Arc<ServerState>, endpoint: Endpoint) {
                 let state = state.clone();
                 let peer_identity = peer_identity.clone();
                 tokio::spawn(async move {
-                    let req: FsRequest = match read_frame(&mut recv).await {
+                    let req: FsRequest = match read_fs_request(&mut recv).await {
                         Ok(r) => r,
                         Err(e) => {
-                            let _ = write_frame(&mut send, &FsResponse::Error(e)).await;
+                            let _ = write_fs_response(&mut send, &FsResponse::Error(e)).await;
                             let _ = send.finish();
                             return;
                         }
@@ -869,7 +932,7 @@ pub async fn serve_quic(state: Arc<ServerState>, endpoint: Endpoint) {
                         }
                     };
 
-                    let _ = write_frame(&mut send, &resp).await;
+                    let _ = write_fs_response(&mut send, &resp).await;
                     let _ = send.finish();
                 });
             }
