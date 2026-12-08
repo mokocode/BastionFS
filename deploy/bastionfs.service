@@ -1,0 +1,38 @@
+[Unit]
+Description=BastionFS Zero Trust Network Filesystem Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=bastion
+Group=bastion
+ExecStart=/usr/local/bin/bastion-server /etc/bastionfs/server.toml
+EnvironmentFile=-/etc/bastionfs/bastionfs.env
+Restart=on-failure
+RestartSec=3s
+
+# Hardened Linux sandboxing (Zero Trust host posture)
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadWritePaths=/var/lib/bastionfs
+ReadOnlyPaths=/etc/bastionfs
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

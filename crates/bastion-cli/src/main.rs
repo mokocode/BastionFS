@@ -1,0 +1,507 @@
+use anyhow::{Result, bail};
+use bastion_client_core::{
+    BastionClient, MountBackend, QuicMountBackend, StoredSession, exchange_oidc_token_with_csr,
+    export_audit_via_admin, list_sessions_via_admin,
+    oidc_login::{PkceLoopbackFlow, discover_oidc_endpoints},
+    reload_policy_via_admin, revoke_via_admin, rotate_kek_via_admin, run_gc_via_admin,
+    verify_audit_via_admin,
+};
+use bastion_proto::{EntryKind, FsResponse, RevokeRequest};
+use bastion_storage::AuditLog;
+use clap::{Parser, Subcommand};
+use std::io::Write;
+use std::path::PathBuf;
+use uuid::Uuid;
+
+fn default_session_path() -> PathBuf {
+    let base = std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."));
+    base.join(".config").join("bastionfs").join("session.json")
+}
+
+#[derive(Parser)]
+#[command(
+    name = "bastion",
+    version,
+    about = "BastionFS Zero Trust Fileshare CLI"
+)]
+struct Cli {
+    /// Path to stored session credentials (defaults to ~/.config/bastionfs/session.json)
+    #[arg(long, global = true)]
+    session_file: Option<PathBuf>,
+
+    /// BYO-PKI / External CA mode: path to client mTLS certificate PEM (bypasses `bastion login`)
+    #[arg(long, global = true)]
+    cert: Option<PathBuf>,
+
+    /// BYO-PKI / External CA mode: path to client mTLS private key PEM
+    #[arg(long, global = true)]
+    key: Option<PathBuf>,
+
+    /// Path to server Root CA PEM (for HTTPS Auth API or BYO-PKI QUIC pinning)
+    #[arg(long, global = true)]
+    ca: Option<PathBuf>,
+
+    /// BYO-PKI mode: server QUIC address (e.g. 127.0.0.1:4433)
+    #[arg(long, global = true)]
+    quic_addr: Option<String>,
+
+    /// BYO-PKI mode: server TLS SNI hostname
+    #[arg(long, global = true, default_value = "localhost")]
+    sni: String,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Authenticate via OIDC (Authentik / Entra ID) and obtain a short-lived mTLS certificate
+    Login {
+        /// Server Auth HTTP URL (e.g. http://127.0.0.1:8443)
+        #[arg(long)]
+        auth_url: String,
+        /// Server QUIC address (e.g. 127.0.0.1:4433)
+        #[arg(long)]
+        quic: String,
+        /// Server TLS SNI hostname
+        #[arg(long, default_value = "localhost")]
+        server_name: String,
+        /// Configured IdP name on the server (e.g. authentik-internal or entra-corp)
+        #[arg(long, default_value = "authentik-internal")]
+        idp: String,
+        /// OIDC ID token (JWT). If omitted, runs interactive PKCE loopback flow.
+        #[arg(long)]
+        token: Option<String>,
+        /// OIDC issuer URL for automatic discovery (e.g. https://auth.internal.example/application/o/bastionfs/)
+        #[arg(long)]
+        issuer: Option<String>,
+        /// Explicit OIDC authorize endpoint (overrides discovery)
+        #[arg(long)]
+        authorize_endpoint: Option<String>,
+        /// Explicit OIDC token endpoint (overrides discovery)
+        #[arg(long)]
+        token_endpoint: Option<String>,
+        /// OIDC client_id for interactive PKCE login
+        #[arg(long, default_value = "bastionfs-cli")]
+        client_id: String,
+        /// Device identifier bound to the session
+        #[arg(long, default_value = "workstation-local")]
+        device_id: String,
+        /// Assert TPM 2.0 / YubiKey / Secure Enclave hardware-backed client key
+        #[arg(long)]
+        hardware_key: bool,
+    },
+    /// Show the currently authenticated identity and session over QUIC/mTLS
+    Whoami,
+    /// List shares visible to the current identity
+    Shares,
+    /// List files and directories inside a share
+    Ls {
+        share: String,
+        #[arg(default_value = "/")]
+        path: String,
+    },
+    /// Create a directory inside a share
+    Mkdir { share: String, path: String },
+    /// Upload a local file to a remote share (encrypted server-side with per-chunk DEK)
+    Write {
+        share: String,
+        remote_path: String,
+        local_file: PathBuf,
+    },
+    /// Read a remote file and write its contents to stdout
+    Read { share: String, remote_path: String },
+    /// Delete a file or directory from a share
+    Rm { share: String, remote_path: String },
+    /// List immutable historical versions of a file (ransomware recovery)
+    Versions { share: String, remote_path: String },
+    /// Restore a file to a previous immutable version
+    Restore {
+        share: String,
+        remote_path: String,
+        version: u64,
+    },
+    /// Mount a remote share locally (Linux FUSE3 with `--features fuse`)
+    Mount { share: String, mountpoint: PathBuf },
+    /// Administrative commands
+    Admin {
+        #[command(subcommand)]
+        action: AdminCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum AdminCommands {
+    /// Verify cryptographic integrity of the tamper-evident audit log (local SQLite DB or remote API)
+    VerifyAudit {
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        auth_url: Option<String>,
+        #[arg(long, env = "BASTION_ADMIN_TOKEN")]
+        admin_token: Option<String>,
+    },
+    /// Immediately revoke an active session or all sessions for a user
+    Revoke {
+        #[arg(long)]
+        auth_url: String,
+        #[arg(long, env = "BASTION_ADMIN_TOKEN")]
+        admin_token: String,
+        #[arg(long)]
+        subject: Option<String>,
+        #[arg(long)]
+        session_id: Option<Uuid>,
+    },
+    /// Rotate a share's Key Encryption Key (KEK) online without downtime
+    RotateKek {
+        #[arg(long)]
+        auth_url: String,
+        #[arg(long, env = "BASTION_ADMIN_TOKEN")]
+        admin_token: String,
+        #[arg(long)]
+        share: String,
+    },
+    /// Hot-reload Cedar policies on the running server without dropping QUIC connections
+    ReloadPolicy {
+        #[arg(long)]
+        auth_url: String,
+        #[arg(long, env = "BASTION_ADMIN_TOKEN")]
+        admin_token: String,
+        /// Optional local Cedar file to push; if omitted, server reloads its configured policy_file
+        #[arg(long)]
+        policy_file: Option<PathBuf>,
+    },
+    /// List active authenticated sessions on the server
+    Sessions {
+        #[arg(long)]
+        auth_url: String,
+        #[arg(long, env = "BASTION_ADMIN_TOKEN")]
+        admin_token: String,
+    },
+    /// Garbage-collect unreferenced encrypted chunks while keeping live and historical versions
+    Gc {
+        #[arg(long)]
+        auth_url: String,
+        #[arg(long, env = "BASTION_ADMIN_TOKEN")]
+        admin_token: String,
+    },
+    /// Export tamper-evident audit log entries as NDJSON/JSONL for SIEM ingestion
+    ExportAudit {
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        auth_url: Option<String>,
+        #[arg(long, env = "BASTION_ADMIN_TOKEN")]
+        admin_token: Option<String>,
+        #[arg(long, default_value_t = 0)]
+        since_id: i64,
+        #[arg(long, default_value_t = 1000)]
+        limit: usize,
+    },
+}
+
+async fn connect_client(cli: &Cli, session_path: &std::path::Path) -> Result<BastionClient> {
+    if let (Some(cert_p), Some(key_p), Some(ca_p), Some(quic)) =
+        (&cli.cert, &cli.key, &cli.ca, &cli.quic_addr)
+    {
+        let cert_pem = std::fs::read_to_string(cert_p)?;
+        let key_pem = std::fs::read_to_string(key_p)?;
+        let ca_pem = std::fs::read_to_string(ca_p)?;
+        let addr: std::net::SocketAddr = quic.parse()?;
+        return Ok(BastionClient::connect(addr, &cli.sni, &ca_pem, &cert_pem, &key_pem).await?);
+    }
+    let session = StoredSession::load_from(session_path)?;
+    Ok(BastionClient::connect_from_session(&session).await?)
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt().init();
+    let cli = Cli::parse();
+    let session_path = cli
+        .session_file
+        .clone()
+        .unwrap_or_else(default_session_path);
+
+    match &cli.command {
+        Commands::Login {
+            auth_url,
+            quic,
+            server_name,
+            idp,
+            token,
+            issuer,
+            authorize_endpoint,
+            token_endpoint,
+            client_id,
+            device_id,
+            hardware_key,
+        } => {
+            let id_token = match token.clone() {
+                Some(t) => t,
+                None => {
+                    let (auth_ep, tok_ep) = match (
+                        authorize_endpoint.clone(),
+                        token_endpoint.clone(),
+                    ) {
+                        (Some(a), Some(t)) => (a, t),
+                        _ => {
+                            let iss = issuer.clone().ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "provide --token <JWT>, --issuer <URL>, or both --authorize-endpoint and --token-endpoint"
+                                )
+                            })?;
+                            let discovered = discover_oidc_endpoints(&iss).await?;
+                            (discovered.authorization_endpoint, discovered.token_endpoint)
+                        }
+                    };
+                    let flow = PkceLoopbackFlow::start(&auth_ep, &tok_ep, client_id).await?;
+                    println!(
+                        "Open this URL in your browser to authenticate with '{idp}':\n\n  {}\n",
+                        flow.authorize_url()
+                    );
+                    println!("Waiting for OIDC callback on {} ...", flow.redirect_uri());
+                    flow.wait_and_exchange().await?
+                }
+            };
+
+            let ca_pem = match &cli.ca {
+                Some(p) => Some(std::fs::read_to_string(p)?),
+                None => None,
+            };
+
+            // Zero Trust CSR flow: private key is generated locally and never sent to the server.
+            let (resp, local_key_pem) = exchange_oidc_token_with_csr(
+                auth_url,
+                ca_pem.as_deref(),
+                idp.clone(),
+                id_token,
+                device_id.clone(),
+                *hardware_key,
+            )
+            .await?;
+
+            let stored = StoredSession {
+                server_quic: quic.clone(),
+                server_name: server_name.clone(),
+                auth_http_url: auth_url.clone(),
+                session_id: resp.session_id,
+                subject: resp.subject.clone(),
+                expires_at: resp.expires_at,
+                client_cert_pem: resp.client_cert_pem,
+                client_key_pem: local_key_pem,
+                ca_cert_pem: resp.ca_cert_pem,
+            };
+            stored.save_to(&session_path)?;
+            println!(
+                "Logged in as {} via CSR (session={}, expires={}). Credentials saved to {}",
+                resp.subject,
+                resp.session_id,
+                resp.expires_at,
+                session_path.display()
+            );
+        }
+        Commands::Whoami => {
+            let client = connect_client(&cli, &session_path).await?;
+            match client.who_am_i().await? {
+                FsResponse::Identity {
+                    subject,
+                    session_id,
+                    groups,
+                    clearance,
+                    compartments,
+                    device_hardware_backed,
+                } => {
+                    println!("Subject:         {subject}");
+                    println!("Session ID:      {session_id}");
+                    println!("Groups:          {groups:?}");
+                    println!("Clearance:       {clearance}");
+                    println!("Compartments:    {compartments:?}");
+                    println!("Hardware Key:    {device_hardware_backed}");
+                }
+                _ => bail!("unexpected response"),
+            }
+            client.close();
+        }
+        Commands::Shares => {
+            let client = connect_client(&cli, &session_path).await?;
+            for sh in client.list_shares().await? {
+                println!("{sh}");
+            }
+            client.close();
+        }
+        Commands::Ls { share, path } => {
+            let client = connect_client(&cli, &session_path).await?;
+            for e in client.readdir(share, path).await? {
+                let kind = match e.kind {
+                    EntryKind::Directory => "DIR ",
+                    EntryKind::File => "FILE",
+                };
+                println!("{kind}  {:>10}  v{:<3}  {}", e.size, e.version, e.path);
+            }
+            client.close();
+        }
+        Commands::Mkdir { share, path } => {
+            let client = connect_client(&cli, &session_path).await?;
+            let attr = client.mkdir(share, path).await?;
+            println!(
+                "Created directory {}:{} (inode={})",
+                share, attr.path, attr.inode
+            );
+            client.close();
+        }
+        Commands::Write {
+            share,
+            remote_path,
+            local_file,
+        } => {
+            let data = std::fs::read(local_file)?;
+            let client = connect_client(&cli, &session_path).await?;
+            let (bytes, version) = client.write(share, remote_path, 0, data).await?;
+            println!("Wrote {bytes} bytes to {share}:{remote_path} (version={version})");
+            client.close();
+        }
+        Commands::Read { share, remote_path } => {
+            let client = connect_client(&cli, &session_path).await?;
+            let data = client.read(share, remote_path, 0, 0).await?;
+            std::io::stdout().write_all(&data)?;
+            client.close();
+        }
+        Commands::Rm { share, remote_path } => {
+            let client = connect_client(&cli, &session_path).await?;
+            client.delete(share, remote_path).await?;
+            println!("Deleted {share}:{remote_path}");
+            client.close();
+        }
+        Commands::Versions { share, remote_path } => {
+            let client = connect_client(&cli, &session_path).await?;
+            for v in client.list_versions(share, remote_path).await? {
+                println!("v{:<4}  {:>10} bytes  {}", v.version, v.size, v.created_at);
+            }
+            client.close();
+        }
+        Commands::Restore {
+            share,
+            remote_path,
+            version,
+        } => {
+            let client = connect_client(&cli, &session_path).await?;
+            let attr = client.restore_version(share, remote_path, *version).await?;
+            println!(
+                "Restored {share}:{remote_path} from v{version} -> new version v{}",
+                attr.version
+            );
+            client.close();
+        }
+        Commands::Mount { share, mountpoint } => {
+            let client = connect_client(&cli, &session_path).await?;
+            let backend = QuicMountBackend::new(client);
+            backend.mount(share, mountpoint).await?;
+        }
+        Commands::Admin { action } => match action {
+            AdminCommands::VerifyAudit {
+                db,
+                auth_url,
+                admin_token,
+            } => {
+                if let Some(db_path) = db {
+                    let audit = AuditLog::open(db_path)?;
+                    let count = audit.verify_chain()?;
+                    println!("OK: Audit chain verified ({count} entries, 0 tampering detected).");
+                } else if let (Some(url), Some(tok)) = (auth_url, admin_token) {
+                    let resp = verify_audit_via_admin(url, tok).await?;
+                    println!(
+                        "OK: Remote audit chain verified ({} entries, intact={}).",
+                        resp.verified_entries, resp.intact
+                    );
+                } else {
+                    bail!("provide either --db <PATH> or --auth-url <URL> + --admin-token <TOKEN>");
+                }
+            }
+            AdminCommands::Revoke {
+                auth_url,
+                admin_token,
+                subject,
+                session_id,
+            } => {
+                let resp = revoke_via_admin(
+                    auth_url,
+                    admin_token,
+                    &RevokeRequest {
+                        session_id: *session_id,
+                        subject: subject.clone(),
+                    },
+                )
+                .await?;
+                println!("Revoked {} active session(s).", resp.revoked_count);
+            }
+            AdminCommands::RotateKek {
+                auth_url,
+                admin_token,
+                share,
+            } => {
+                let resp = rotate_kek_via_admin(auth_url, admin_token, share).await?;
+                println!(
+                    "Rotated share '{}' KEK to version {}.",
+                    resp.share, resp.new_key_version
+                );
+            }
+            AdminCommands::ReloadPolicy {
+                auth_url,
+                admin_token,
+                policy_file,
+            } => {
+                let src = match policy_file {
+                    Some(p) => Some(std::fs::read_to_string(p)?),
+                    None => None,
+                };
+                reload_policy_via_admin(auth_url, admin_token, src).await?;
+                println!("Cedar policies hot-reloaded on server.");
+            }
+            AdminCommands::Sessions {
+                auth_url,
+                admin_token,
+            } => {
+                let sessions = list_sessions_via_admin(auth_url, admin_token).await?;
+                println!("Active sessions: {}", sessions.len());
+                for s in sessions {
+                    println!(
+                        "  {}  {}  idp={}  hw_key={}  expires={}",
+                        s.session_id, s.subject, s.idp_name, s.device_hardware_backed, s.expires_at
+                    );
+                }
+            }
+            AdminCommands::Gc {
+                auth_url,
+                admin_token,
+            } => {
+                let report = run_gc_via_admin(auth_url, admin_token).await?;
+                println!(
+                    "GC complete: scanned={}, retained={}, deleted={}",
+                    report.scanned_chunks, report.retained_chunks, report.deleted_chunks
+                );
+            }
+            AdminCommands::ExportAudit {
+                db,
+                auth_url,
+                admin_token,
+                since_id,
+                limit,
+            } => {
+                let ndjson = if let Some(db_path) = db {
+                    let audit = AuditLog::open(db_path)?;
+                    audit.export_jsonl_since(*since_id, *limit)?
+                } else if let (Some(url), Some(tok)) = (auth_url, admin_token) {
+                    export_audit_via_admin(url, tok, *since_id, *limit).await?
+                } else {
+                    bail!("provide either --db <PATH> or --auth-url <URL> + --admin-token <TOKEN>");
+                };
+                print!("{ndjson}");
+            }
+        },
+    }
+
+    Ok(())
+}

@@ -1,0 +1,20 @@
+[package]
+name = "bastion-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "bastion"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+bastion-auth = { path = "../bastion-auth" }
+bastion-client-core = { path = "../bastion-client-core" }
+bastion-proto = { path = "../bastion-proto" }
+bastion-storage = { path = "../bastion-storage" }
+clap.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true

@@ -1,0 +1,1189 @@
+pub mod https;
+pub mod metrics;
+pub mod scim;
+
+use anyhow::{Result, anyhow};
+use axum::{
+    Json, Router,
+    extract::{Query, State},
+    http::{HeaderMap, StatusCode, header::AUTHORIZATION},
+    response::Html,
+    routing::{get, post},
+};
+use bastion_auth::{ActiveSession, OidcVerifier, SessionManager};
+use bastion_crypto::{
+    EnvelopeCipher,
+    keystore::SealedKeyStore,
+    pki::{
+        CertificateAuthority, PeerCertIdentity, extract_peer_identity_from_der, parse_certs_pem,
+        parse_private_key_pem,
+    },
+};
+use bastion_policy::{EvalContext, PolicyEngine, PrincipalAttrs, ResourceAttrs};
+use bastion_proto::{
+    ALPN_BASTIONFS_V1, AuditVerifyResponse, AuthExchangeRequest, AuthExchangeResponse, ChunkRef,
+    Classification, FsRequest, FsResponse, GcReport, ProtoError, ReloadPolicyRequest,
+    RevokeRequest, RevokeResponse, RotateKekRequest, RotateKekResponse, read_frame, write_frame,
+};
+use bastion_storage::{
+    AuditEvent, AuditLog, ChunkStore, DirectoryStore, SqliteMetadataStore, StorageError,
+};
+use chrono::Utc;
+use metrics::ServerMetrics;
+use quinn::Endpoint;
+use rustls::{RootCertStore, pki_types::CertificateDer, server::WebPkiClientVerifier};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, RwLock};
+use tracing::{info, warn};
+use uuid::Uuid;
+
+/// Maximum plaintext size per encrypted content-addressed chunk (1 MiB).
+pub const CHUNK_SIZE: usize = 1024 * 1024;
+
+pub struct ServerState {
+    pub ca: Arc<dyn CertificateAuthority>,
+    /// Additional trusted client CAs (PEM) for BYO-PKI / Corporate / Smartcard mTLS.
+    pub extra_trusted_client_cas_pem: Vec<String>,
+    /// Whether BYO-PKI / external CA client certs (e.g. corporate smartcards) satisfy `device_hardware_backed`.
+    pub external_mtls_hardware_backed: bool,
+    pub oidc: OidcVerifier,
+    pub sessions: SessionManager,
+    pub policy: RwLock<PolicyEngine>,
+    pub policy_src: RwLock<String>,
+    pub policy_file: Option<PathBuf>,
+    pub chunks: Arc<dyn ChunkStore>,
+    pub metadata: SqliteMetadataStore,
+    pub directory: DirectoryStore,
+    pub audit: AuditLog,
+    pub keystore: RwLock<SealedKeyStore>,
+    pub admin_token: Option<String>,
+    pub scim_token: Option<String>,
+    pub cert_ttl_secs: i64,
+    pub metrics: ServerMetrics,
+}
+
+impl ServerState {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        ca: Arc<dyn CertificateAuthority>,
+        oidc: OidcVerifier,
+        sessions: SessionManager,
+        policy: PolicyEngine,
+        policy_file: Option<PathBuf>,
+        chunks: Arc<dyn ChunkStore>,
+        metadata: SqliteMetadataStore,
+        directory: DirectoryStore,
+        audit: AuditLog,
+        keystore: SealedKeyStore,
+        admin_token: Option<String>,
+        scim_token: Option<String>,
+        cert_ttl_secs: i64,
+    ) -> Self {
+        Self {
+            ca,
+            extra_trusted_client_cas_pem: Vec::new(),
+            external_mtls_hardware_backed: true,
+            oidc,
+            sessions,
+            policy: RwLock::new(policy),
+            policy_src: RwLock::new(
+                policy_file
+                    .as_ref()
+                    .and_then(|p| std::fs::read_to_string(p).ok())
+                    .unwrap_or_default(),
+            ),
+            policy_file,
+            chunks,
+            metadata,
+            directory,
+            audit,
+            keystore: RwLock::new(keystore),
+            admin_token,
+            scim_token,
+            cert_ttl_secs,
+            metrics: ServerMetrics::default(),
+        }
+    }
+
+    pub fn with_trusted_client_cas(mut self, cas_pem: Vec<String>, hardware_backed: bool) -> Self {
+        self.extra_trusted_client_cas_pem = cas_pem;
+        self.external_mtls_hardware_backed = hardware_backed;
+        self
+    }
+
+    /// Registers a share in metadata and ensures a persisted 256-bit share KEK exists.
+    pub fn register_share(
+        &self,
+        name: &str,
+        default_classification: Classification,
+        default_compartment: &str,
+    ) -> Result<u32> {
+        self.metadata
+            .create_share(name, default_classification, default_compartment)?;
+        let mut ks = self.keystore.write().expect("keystore lock poisoned");
+        Ok(ks.ensure_share_kek(name)?)
+    }
+
+    /// Rotates a share's KEK to `version + 1` in the sealed keystore without downtime.
+    pub fn rotate_share_kek(&self, share: &str) -> Result<u32> {
+        // Ensure share exists in metadata first
+        let _ = self.metadata.get_share(share)?;
+        let mut ks = self.keystore.write().expect("keystore lock poisoned");
+        Ok(ks.rotate_share_kek(share)?)
+    }
+
+    /// Atomically hot-reloads the Cedar policy set without dropping active QUIC connections.
+    pub fn reload_policy(&self, cedar_src: &str) -> Result<()> {
+        let new_engine = PolicyEngine::from_cedar_src(cedar_src)?;
+        let mut guard = self.policy.write().expect("policy lock poisoned");
+        *guard = new_engine;
+        *self.policy_src.write().expect("policy_src lock poisoned") = cedar_src.to_string();
+        Ok(())
+    }
+
+    /// Runs safe garbage collection of unreferenced encrypted chunks while preserving
+    /// every chunk referenced by active files OR immutable historical versions.
+    pub async fn run_gc(&self) -> Result<GcReport> {
+        let referenced = self.metadata.all_referenced_chunk_hashes()?;
+        let all_hashes = self.chunks.list_all_hashes().await?;
+        let scanned_chunks = all_hashes.len();
+        let mut deleted_chunks = 0usize;
+        let mut retained_chunks = 0usize;
+
+        for hash in all_hashes {
+            if referenced.contains(&hash) {
+                retained_chunks += 1;
+            } else if self.chunks.delete_chunk(&hash).await? {
+                deleted_chunks += 1;
+            }
+        }
+        Ok(GcReport {
+            scanned_chunks,
+            retained_chunks,
+            deleted_chunks,
+        })
+    }
+
+    /// Builds a QUIC server configuration enforcing mandatory mTLS against `self.ca`.
+    pub fn build_quic_server_config(
+        &self,
+        dns_names: &[String],
+        ip_addrs: &[IpAddr],
+    ) -> Result<quinn::ServerConfig> {
+        let server_pair = self.ca.issue_server_cert(dns_names, ip_addrs, 365)?;
+        let cert_chain = parse_certs_pem(&server_pair.cert_pem)?;
+        let private_key = parse_private_key_pem(&server_pair.key_pem)?;
+
+        let mut roots = RootCertStore::empty();
+        roots.add(CertificateDer::from(self.ca.ca_cert_der()))?;
+        for extra_pem in &self.extra_trusted_client_cas_pem {
+            for cert in parse_certs_pem(extra_pem)? {
+                roots.add(cert)?;
+            }
+        }
+
+        #[allow(deprecated)]
+        // ring used for fast portable builds; aws-lc-rs (PQ) is a drop-in feature swap
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let client_verifier =
+            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+                .build()
+                .map_err(|e| anyhow!("failed to build mTLS client verifier: {e}"))?;
+
+        let mut tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_client_cert_verifier(client_verifier)
+            .with_single_cert(cert_chain, private_key)?;
+
+        tls_cfg.alpn_protocols = vec![ALPN_BASTIONFS_V1.to_vec()];
+
+        let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls_cfg)?;
+        Ok(quinn::ServerConfig::with_crypto(Arc::new(quic_crypto)))
+    }
+
+    /// Builds a native HTTPS `rustls::ServerConfig` for the Auth/Admin/SCIM HTTP API,
+    /// signed by `self.ca` (ideal for standalone & air-gapped deployments).
+    pub fn build_https_server_config(
+        &self,
+        dns_names: &[String],
+        ip_addrs: &[IpAddr],
+    ) -> Result<Arc<rustls::ServerConfig>> {
+        let server_pair = self.ca.issue_server_cert(dns_names, ip_addrs, 365)?;
+        let cert_chain = parse_certs_pem(&server_pair.cert_pem)?;
+        let private_key = parse_private_key_pem(&server_pair.key_pem)?;
+
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
+            .with_no_client_auth()
+            .with_single_cert(cert_chain, private_key)?;
+        tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Ok(Arc::new(tls_cfg))
+    }
+
+    fn verify_bearer_token(
+        expected: Option<&str>,
+        headers: &HeaderMap,
+        label: &str,
+    ) -> Result<(), (StatusCode, String)> {
+        let Some(expected) = expected else {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                format!("{label} API disabled (no token configured)"),
+            ));
+        };
+        let auth = headers
+            .get(AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+            .ok_or_else(|| {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    format!("missing Bearer {label} token"),
+                )
+            })?;
+
+        // Constant-time comparison of SHA-256 digests
+        let a = Sha256::digest(expected.as_bytes());
+        let b = Sha256::digest(auth.as_bytes());
+        let mut diff = 0u8;
+        for (x, y) in a.iter().zip(b.iter()) {
+            diff |= x ^ y;
+        }
+        if diff == 0 {
+            Ok(())
+        } else {
+            Err((StatusCode::UNAUTHORIZED, format!("invalid {label} token")))
+        }
+    }
+
+    fn verify_admin_bearer(&self, headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
+        Self::verify_bearer_token(self.admin_token.as_deref(), headers, "admin")
+    }
+
+    pub(crate) fn verify_scim_bearer(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<(), (StatusCode, String)> {
+        Self::verify_bearer_token(self.scim_token.as_deref(), headers, "scim")
+    }
+
+    /// Overlays live SCIM-provisioned `active`, `groups`, `clearance`, and `compartments`
+    /// onto an active session so IdP changes take effect immediately without waiting for re-login.
+    pub fn resolve_effective_session(
+        &self,
+        session: &ActiveSession,
+    ) -> Result<ActiveSession, ProtoError> {
+        let dir_user = self
+            .directory
+            .resolve_effective_identity(&session.subject)
+            .map_err(|e| ProtoError::Internal(e.to_string()))?;
+
+        match dir_user {
+            Some(u) => {
+                if !u.active {
+                    return Err(ProtoError::SessionInvalid(session.session_id));
+                }
+                let mut effective = session.clone();
+                effective.groups = u.groups;
+                effective.clearance = u.clearance;
+                effective.compartments = u.compartments;
+                Ok(effective)
+            }
+            None => Ok(session.clone()),
+        }
+    }
+
+    fn principal_from_session(session: &ActiveSession) -> PrincipalAttrs {
+        PrincipalAttrs {
+            subject: session.subject.clone(),
+            groups: session.groups.clone(),
+            clearance: session.clearance,
+            compartments: session.compartments.clone(),
+        }
+    }
+
+    fn ctx_from_session(session: &ActiveSession) -> EvalContext {
+        EvalContext {
+            device_hardware_backed: session.device_hardware_backed,
+            session_id: session.session_id.to_string(),
+        }
+    }
+
+    fn check_policy_and_audit(
+        &self,
+        session: &ActiveSession,
+        action: &str,
+        resource: &ResourceAttrs,
+    ) -> Result<(), ProtoError> {
+        let principal = Self::principal_from_session(session);
+        let ctx = Self::ctx_from_session(session);
+
+        let allowed = {
+            let engine = self.policy.read().expect("policy lock poisoned");
+            engine
+                .is_allowed(&principal, action, resource, &ctx)
+                .map_err(|e| ProtoError::Internal(e.to_string()))?
+        };
+
+        // Every access decision is recorded in the tamper-evident hash-chained audit log.
+        if let Err(e) = self.audit.append(&AuditEvent {
+            timestamp: Utc::now(),
+            subject: session.subject.clone(),
+            session_id: session.session_id.to_string(),
+            device_id: session.device_id.clone(),
+            share: resource.share.clone(),
+            path: resource.path.clone(),
+            action: action.to_string(),
+            allowed,
+        }) {
+            return Err(ProtoError::Internal(format!("audit log failure: {e}")));
+        }
+
+        if allowed {
+            self.metrics.policy_allow.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        } else {
+            self.metrics.policy_deny.fetch_add(1, Ordering::Relaxed);
+            Err(ProtoError::AccessDenied(format!(
+                "policy denied '{action}' on {}:{}",
+                resource.share, resource.path
+            )))
+        }
+    }
+
+    fn map_storage_err(err: StorageError) -> ProtoError {
+        match err {
+            StorageError::NotFound(m) => ProtoError::NotFound(m),
+            StorageError::AlreadyExists(m) => ProtoError::AlreadyExists(m),
+            StorageError::InvalidPath(m) => ProtoError::InvalidPath(m),
+            other => ProtoError::Internal(other.to_string()),
+        }
+    }
+
+    fn resource_for_existing_or_share(
+        &self,
+        share: &str,
+        path: &str,
+    ) -> Result<ResourceAttrs, ProtoError> {
+        if let Ok(attr) = self.metadata.stat(share, path) {
+            return Ok(ResourceAttrs {
+                share: attr.share,
+                path: attr.path,
+                classification: attr.classification.as_i64(),
+                compartment: attr.compartment,
+            });
+        }
+        let share_info = self
+            .metadata
+            .get_share(share)
+            .map_err(Self::map_storage_err)?;
+        let norm = bastion_storage::normalize_path(path).map_err(Self::map_storage_err)?;
+        Ok(ResourceAttrs {
+            share: share_info.name,
+            path: norm,
+            classification: share_info.default_classification.as_i64(),
+            compartment: share_info.default_compartment,
+        })
+    }
+
+    async fn read_full_plaintext(
+        &self,
+        share: &str,
+        chunks: &[ChunkRef],
+    ) -> Result<Vec<u8>, ProtoError> {
+        let mut out = Vec::new();
+        for cref in chunks {
+            let encrypted = self
+                .chunks
+                .get_chunk(&cref.chunk_hash)
+                .await
+                .map_err(Self::map_storage_err)?;
+            let plain = {
+                let ks = self.keystore.read().expect("keystore lock poisoned");
+                let kek = ks.get_kek(share, encrypted.key_version).ok_or_else(|| {
+                    ProtoError::Internal(format!(
+                        "missing KEK v{} for share '{share}'",
+                        encrypted.key_version
+                    ))
+                })?;
+                EnvelopeCipher::decrypt_chunk(kek, share, &encrypted)
+                    .map_err(|e| ProtoError::Internal(e.to_string()))?
+            };
+            out.extend_from_slice(&plain);
+        }
+        Ok(out)
+    }
+
+    /// Processes a single authenticated `FsRequest`.
+    pub async fn handle_fs_request(&self, session: &ActiveSession, req: FsRequest) -> FsResponse {
+        self.metrics.fs_requests.fetch_add(1, Ordering::Relaxed);
+        match req {
+            FsRequest::WhoAmI => FsResponse::Identity {
+                subject: session.subject.clone(),
+                session_id: session.session_id,
+                groups: session.groups.clone(),
+                clearance: session.clearance,
+                compartments: session.compartments.clone(),
+                device_hardware_backed: session.device_hardware_backed,
+            },
+            FsRequest::ListShares => {
+                let shares = match self.metadata.list_shares() {
+                    Ok(s) => s,
+                    Err(e) => return FsResponse::Error(Self::map_storage_err(e)),
+                };
+                let principal = Self::principal_from_session(session);
+                let ctx = Self::ctx_from_session(session);
+                let engine = self.policy.read().expect("policy lock poisoned");
+                let visible = shares
+                    .into_iter()
+                    .filter(|sh| {
+                        let res = ResourceAttrs {
+                            share: sh.name.clone(),
+                            path: "/".into(),
+                            classification: sh.default_classification.as_i64(),
+                            compartment: sh.default_compartment.clone(),
+                        };
+                        engine
+                            .is_allowed(&principal, "list", &res, &ctx)
+                            .unwrap_or(false)
+                    })
+                    .map(|sh| sh.name)
+                    .collect();
+                FsResponse::Shares(visible)
+            }
+            FsRequest::Stat { share, path } => {
+                let resource = match self.resource_for_existing_or_share(&share, &path) {
+                    Ok(r) => r,
+                    Err(e) => return FsResponse::Error(e),
+                };
+                if let Err(e) = self.check_policy_and_audit(session, "list", &resource) {
+                    return FsResponse::Error(e);
+                }
+                match self.metadata.stat(&share, &path) {
+                    Ok(attr) => FsResponse::Attr(attr),
+                    Err(e) => FsResponse::Error(Self::map_storage_err(e)),
+                }
+            }
+            FsRequest::ReadDir { share, path } => {
+                let resource = match self.resource_for_existing_or_share(&share, &path) {
+                    Ok(r) => r,
+                    Err(e) => return FsResponse::Error(e),
+                };
+                if let Err(e) = self.check_policy_and_audit(session, "list", &resource) {
+                    return FsResponse::Error(e);
+                }
+                match self.metadata.readdir(&share, &path) {
+                    Ok(entries) => FsResponse::DirEntries(entries),
+                    Err(e) => FsResponse::Error(Self::map_storage_err(e)),
+                }
+            }
+            FsRequest::Mkdir { share, path } => {
+                let resource = match self.resource_for_existing_or_share(&share, &path) {
+                    Ok(r) => r,
+                    Err(e) => return FsResponse::Error(e),
+                };
+                if let Err(e) = self.check_policy_and_audit(session, "write", &resource) {
+                    return FsResponse::Error(e);
+                }
+                match self.metadata.mkdir(&share, &path) {
+                    Ok(attr) => FsResponse::Attr(attr),
+                    Err(e) => FsResponse::Error(Self::map_storage_err(e)),
+                }
+            }
+            FsRequest::Read {
+                share,
+                path,
+                offset,
+                len,
+            } => {
+                let resource = match self.resource_for_existing_or_share(&share, &path) {
+                    Ok(r) => r,
+                    Err(e) => return FsResponse::Error(e),
+                };
+                if let Err(e) = self.check_policy_and_audit(session, "read", &resource) {
+                    return FsResponse::Error(e);
+                }
+                let (_attr, chunks) = match self.metadata.get_file_chunks(&share, &path) {
+                    Ok(v) => v,
+                    Err(e) => return FsResponse::Error(Self::map_storage_err(e)),
+                };
+                let plaintext = match self.read_full_plaintext(&share, &chunks).await {
+                    Ok(p) => p,
+                    Err(e) => return FsResponse::Error(e),
+                };
+                let start = (offset as usize).min(plaintext.len());
+                let end = if len == 0 {
+                    plaintext.len()
+                } else {
+                    start.saturating_add(len as usize).min(plaintext.len())
+                };
+                let slice = plaintext[start..end].to_vec();
+                self.metrics
+                    .bytes_read
+                    .fetch_add(slice.len() as u64, Ordering::Relaxed);
+                FsResponse::Data(slice)
+            }
+            FsRequest::Write {
+                share,
+                path,
+                offset,
+                data,
+            } => {
+                let resource = match self.resource_for_existing_or_share(&share, &path) {
+                    Ok(r) => r,
+                    Err(e) => return FsResponse::Error(e),
+                };
+                if let Err(e) = self.check_policy_and_audit(session, "write", &resource) {
+                    return FsResponse::Error(e);
+                }
+
+                // If writing at an offset into an existing file, splice cleanly.
+                let mut buffer = if offset > 0 {
+                    match self.metadata.get_file_chunks(&share, &path) {
+                        Ok((_, existing_chunks)) => {
+                            match self.read_full_plaintext(&share, &existing_chunks).await {
+                                Ok(buf) => buf,
+                                Err(e) => return FsResponse::Error(e),
+                            }
+                        }
+                        Err(StorageError::NotFound(_)) => Vec::new(),
+                        Err(e) => return FsResponse::Error(Self::map_storage_err(e)),
+                    }
+                } else {
+                    Vec::new()
+                };
+
+                let write_start = offset as usize;
+                let write_end = write_start + data.len();
+                if buffer.len() < write_end {
+                    buffer.resize(write_end, 0);
+                }
+                buffer[write_start..write_end].copy_from_slice(&data);
+
+                // Split into encrypted content-addressed chunks using the latest share KEK.
+                let mut chunk_refs = Vec::new();
+                let mut pos = 0usize;
+                for slice in buffer.chunks(CHUNK_SIZE) {
+                    let encrypted = {
+                        let ks = self.keystore.read().expect("keystore lock poisoned");
+                        let kek = match ks.latest_kek(&share) {
+                            Some(k) => k,
+                            None => {
+                                return FsResponse::Error(ProtoError::Internal(format!(
+                                    "missing KEK for share '{share}'"
+                                )));
+                            }
+                        };
+                        match EnvelopeCipher::encrypt_chunk(kek, &share, slice) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                return FsResponse::Error(ProtoError::Internal(e.to_string()));
+                            }
+                        }
+                    };
+                    let hash = match self.chunks.put_chunk(&encrypted).await {
+                        Ok(h) => h,
+                        Err(e) => return FsResponse::Error(Self::map_storage_err(e)),
+                    };
+                    chunk_refs.push(ChunkRef {
+                        chunk_hash: hash,
+                        offset: pos as u64,
+                        plaintext_len: slice.len() as u32,
+                    });
+                    pos += slice.len();
+                }
+
+                match self
+                    .metadata
+                    .put_file_chunks(&share, &path, buffer.len() as u64, &chunk_refs)
+                {
+                    Ok(attr) => {
+                        self.metrics
+                            .bytes_written
+                            .fetch_add(data.len() as u64, Ordering::Relaxed);
+                        FsResponse::Written {
+                            bytes: data.len() as u64,
+                            new_version: attr.version,
+                        }
+                    }
+                    Err(e) => FsResponse::Error(Self::map_storage_err(e)),
+                }
+            }
+            FsRequest::Rename { share, from, to } => {
+                let resource = match self.resource_for_existing_or_share(&share, &from) {
+                    Ok(r) => r,
+                    Err(e) => return FsResponse::Error(e),
+                };
+                if let Err(e) = self.check_policy_and_audit(session, "write", &resource) {
+                    return FsResponse::Error(e);
+                }
+                match self.metadata.rename(&share, &from, &to) {
+                    Ok(()) => FsResponse::Ok,
+                    Err(e) => FsResponse::Error(Self::map_storage_err(e)),
+                }
+            }
+            FsRequest::Delete { share, path } => {
+                let resource = match self.resource_for_existing_or_share(&share, &path) {
+                    Ok(r) => r,
+                    Err(e) => return FsResponse::Error(e),
+                };
+                if let Err(e) = self.check_policy_and_audit(session, "delete", &resource) {
+                    return FsResponse::Error(e);
+                }
+                match self.metadata.delete(&share, &path) {
+                    Ok(()) => FsResponse::Ok,
+                    Err(e) => FsResponse::Error(Self::map_storage_err(e)),
+                }
+            }
+            FsRequest::ListVersions { share, path } => {
+                let resource = match self.resource_for_existing_or_share(&share, &path) {
+                    Ok(r) => r,
+                    Err(e) => return FsResponse::Error(e),
+                };
+                if let Err(e) = self.check_policy_and_audit(session, "read", &resource) {
+                    return FsResponse::Error(e);
+                }
+                match self.metadata.list_versions(&share, &path) {
+                    Ok(versions) => FsResponse::Versions(versions),
+                    Err(e) => FsResponse::Error(Self::map_storage_err(e)),
+                }
+            }
+            FsRequest::ReadVersion {
+                share,
+                path,
+                version,
+                offset,
+                len,
+            } => {
+                let resource = match self.resource_for_existing_or_share(&share, &path) {
+                    Ok(r) => r,
+                    Err(e) => return FsResponse::Error(e),
+                };
+                if let Err(e) = self.check_policy_and_audit(session, "read", &resource) {
+                    return FsResponse::Error(e);
+                }
+                let (_attr, chunks) = match self.metadata.get_version_chunks(&share, &path, version)
+                {
+                    Ok(v) => v,
+                    Err(e) => return FsResponse::Error(Self::map_storage_err(e)),
+                };
+                let plaintext = match self.read_full_plaintext(&share, &chunks).await {
+                    Ok(p) => p,
+                    Err(e) => return FsResponse::Error(e),
+                };
+                let start = (offset as usize).min(plaintext.len());
+                let end = if len == 0 {
+                    plaintext.len()
+                } else {
+                    start.saturating_add(len as usize).min(plaintext.len())
+                };
+                let slice = plaintext[start..end].to_vec();
+                self.metrics
+                    .bytes_read
+                    .fetch_add(slice.len() as u64, Ordering::Relaxed);
+                FsResponse::Data(slice)
+            }
+            FsRequest::RestoreVersion {
+                share,
+                path,
+                version,
+            } => {
+                let resource = match self.resource_for_existing_or_share(&share, &path) {
+                    Ok(r) => r,
+                    Err(e) => return FsResponse::Error(e),
+                };
+                if let Err(e) = self.check_policy_and_audit(session, "write", &resource) {
+                    return FsResponse::Error(e);
+                }
+                match self.metadata.restore_version(&share, &path, version) {
+                    Ok(attr) => FsResponse::Attr(attr),
+                    Err(e) => FsResponse::Error(Self::map_storage_err(e)),
+                }
+            }
+        }
+    }
+}
+
+/// Starts the QUIC/mTLS accept loop on a bound `quinn::Endpoint`.
+pub async fn serve_quic(state: Arc<ServerState>, endpoint: Endpoint) {
+    while let Some(incoming) = endpoint.accept().await {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let conn = match incoming.await {
+                Ok(c) => c,
+                Err(e) => {
+                    warn!(error = %e, "QUIC handshake failed (mTLS rejected or transport error)");
+                    return;
+                }
+            };
+
+            let peer_identity = match extract_peer_identity(&conn) {
+                Ok(id) => id,
+                Err(e) => {
+                    warn!(error = %e, "Rejected QUIC peer without valid client certificate identity");
+                    conn.close(1u32.into(), b"invalid client certificate");
+                    return;
+                }
+            };
+
+            state
+                .metrics
+                .quic_connections
+                .fetch_add(1, Ordering::Relaxed);
+            info!(?peer_identity, remote = %conn.remote_address(), "Accepted mTLS QUIC connection");
+
+            loop {
+                let (mut send, mut recv) = match conn.accept_bi().await {
+                    Ok(streams) => streams,
+                    Err(_) => break,
+                };
+                let state = state.clone();
+                let peer_identity = peer_identity.clone();
+                tokio::spawn(async move {
+                    let req: FsRequest = match read_frame(&mut recv).await {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let _ = write_frame(&mut send, &FsResponse::Error(e)).await;
+                            let _ = send.finish();
+                            return;
+                        }
+                    };
+
+                    // Re-validate session AND live SCIM directory state on EVERY request.
+                    let resp = match &peer_identity {
+                        PeerCertIdentity::SessionBound(session_id) => {
+                            match state.sessions.validate(*session_id) {
+                                Some(active_session) => {
+                                    match state.resolve_effective_session(&active_session) {
+                                        Ok(effective) => {
+                                            state.handle_fs_request(&effective, req).await
+                                        }
+                                        Err(e) => FsResponse::Error(e),
+                                    }
+                                }
+                                None => FsResponse::Error(ProtoError::SessionInvalid(*session_id)),
+                            }
+                        }
+                        PeerCertIdentity::ExternalSubject { subject } => {
+                            // BYO-PKI / Corporate Smartcard mTLS: resolve live identity from SCIM DirectoryStore.
+                            match state.directory.resolve_effective_identity(subject) {
+                                Ok(Some(dir_user)) if dir_user.active => {
+                                    let now = Utc::now();
+                                    let ephemeral = ActiveSession {
+                                        session_id: Uuid::nil(),
+                                        subject: dir_user.user_name,
+                                        idp_name: "external-mtls".into(),
+                                        groups: dir_user.groups,
+                                        clearance: dir_user.clearance,
+                                        compartments: dir_user.compartments,
+                                        device_id: "external-pki-cert".into(),
+                                        device_hardware_backed: state.external_mtls_hardware_backed,
+                                        issued_at: now,
+                                        expires_at: now + chrono::Duration::seconds(60),
+                                        revoked: false,
+                                    };
+                                    state.handle_fs_request(&ephemeral, req).await
+                                }
+                                Ok(Some(_inactive)) => {
+                                    FsResponse::Error(ProtoError::SessionInvalid(Uuid::nil()))
+                                }
+                                Ok(None) => FsResponse::Error(ProtoError::AccessDenied(format!(
+                                    "external mTLS subject '{subject}' is not provisioned in SCIM directory"
+                                ))),
+                                Err(e) => FsResponse::Error(ProtoError::Internal(e.to_string())),
+                            }
+                        }
+                    };
+
+                    let _ = write_frame(&mut send, &resp).await;
+                    let _ = send.finish();
+                });
+            }
+        });
+    }
+}
+
+fn extract_peer_identity(conn: &quinn::Connection) -> Result<PeerCertIdentity> {
+    let identity = conn
+        .peer_identity()
+        .ok_or_else(|| anyhow!("missing peer identity"))?;
+    let certs = identity
+        .downcast::<Vec<CertificateDer<'static>>>()
+        .map_err(|_| anyhow!("unexpected peer identity type"))?;
+    let leaf = certs
+        .first()
+        .ok_or_else(|| anyhow!("empty peer certificate chain"))?;
+    Ok(extract_peer_identity_from_der(leaf.as_ref())?)
+}
+
+const ADMIN_UI_HTML: &str = include_str!("../web/admin.html");
+
+/// Builds the Axum HTTP Auth, Admin, Web-UI & SCIM 2.0 API router.
+pub fn build_auth_router(state: Arc<ServerState>) -> Router {
+    Router::new()
+        .route("/admin", get(admin_ui_handler))
+        .route("/metrics", get(prometheus_metrics_handler))
+        .route("/v1/health", get(health_handler))
+        .route("/v1/auth/exchange", post(auth_exchange_handler))
+        .route("/v1/auth/backchannel-logout", post(revoke_handler))
+        .route("/v1/admin/overview", get(admin_overview_handler))
+        .route("/v1/admin/revoke", post(revoke_handler))
+        .route("/v1/admin/rotate-kek", post(rotate_kek_handler))
+        .route("/v1/admin/reload-policy", post(reload_policy_handler))
+        .route("/v1/admin/sessions", get(list_sessions_handler))
+        .route("/v1/admin/audit/verify", get(verify_audit_handler))
+        .route("/v1/admin/audit/recent", get(recent_audit_handler))
+        .route("/v1/admin/audit/export", get(export_audit_handler))
+        .route("/v1/admin/gc", post(gc_handler))
+        .with_state(state.clone())
+        .merge(scim::scim_router(state))
+}
+
+async fn admin_ui_handler() -> (HeaderMap, Html<&'static str>) {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "Content-Security-Policy",
+        "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
+            .parse()
+            .unwrap(),
+    );
+    headers.insert("X-Frame-Options", "DENY".parse().unwrap());
+    headers.insert("X-Content-Type-Options", "nosniff".parse().unwrap());
+    (headers, Html(ADMIN_UI_HTML))
+}
+
+async fn health_handler() -> &'static str {
+    "ok"
+}
+
+async fn auth_exchange_handler(
+    State(state): State<Arc<ServerState>>,
+    Json(req): Json<AuthExchangeRequest>,
+) -> Result<Json<AuthExchangeResponse>, (StatusCode, String)> {
+    let identity = match state
+        .oidc
+        .verify_id_token(&req.idp_name, &req.id_token)
+        .await
+    {
+        Ok(id) => id,
+        Err(e) => {
+            state
+                .metrics
+                .auth_exchange_err
+                .fetch_add(1, Ordering::Relaxed);
+            return Err((StatusCode::UNAUTHORIZED, e.to_string()));
+        }
+    };
+
+    // If user is provisioned via SCIM, enforce `active` and overlay live groups/clearance/compartments.
+    let (groups, clearance, compartments) = match state
+        .directory
+        .resolve_effective_identity(&identity.subject)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    {
+        Some(dir_user) => {
+            if !dir_user.active {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "user '{}' is deactivated in SCIM directory",
+                        identity.subject
+                    ),
+                ));
+            }
+            (dir_user.groups, dir_user.clearance, dir_user.compartments)
+        }
+        None => (identity.groups, identity.clearance, identity.compartments),
+    };
+
+    let session = state.sessions.create_session(
+        identity.subject.clone(),
+        identity.idp_name,
+        groups,
+        clearance,
+        compartments,
+        req.device_id,
+        req.device_hardware_backed,
+        state.cert_ttl_secs,
+    );
+
+    let (client_cert_pem, client_key_pem) = if let Some(ref csr_pem) = req.csr_pem {
+        let cert_pem = state
+            .ca
+            .sign_client_csr(
+                csr_pem,
+                session.session_id,
+                &session.subject,
+                state.cert_ttl_secs,
+            )
+            .await
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        (cert_pem, None)
+    } else {
+        let cert_pair = state
+            .ca
+            .issue_client_cert(session.session_id, &session.subject, state.cert_ttl_secs)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        (cert_pair.cert_pem, Some(cert_pair.key_pem))
+    };
+
+    state
+        .metrics
+        .auth_exchange_ok
+        .fetch_add(1, Ordering::Relaxed);
+
+    Ok(Json(AuthExchangeResponse {
+        session_id: session.session_id,
+        subject: session.subject,
+        expires_at: session.expires_at,
+        client_cert_pem,
+        client_key_pem,
+        ca_cert_pem: state.ca.ca_cert_pem().to_string(),
+    }))
+}
+
+async fn revoke_handler(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(req): Json<RevokeRequest>,
+) -> Result<Json<RevokeResponse>, (StatusCode, String)> {
+    state.verify_admin_bearer(&headers)?;
+    let mut revoked_count = 0usize;
+    if let Some(sid) = req.session_id
+        && state.sessions.revoke_session(sid)
+    {
+        revoked_count += 1;
+    }
+    if let Some(ref subject) = req.subject {
+        revoked_count += state.sessions.revoke_user(subject);
+    }
+    Ok(Json(RevokeResponse { revoked_count }))
+}
+
+async fn rotate_kek_handler(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(req): Json<RotateKekRequest>,
+) -> Result<Json<RotateKekResponse>, (StatusCode, String)> {
+    state.verify_admin_bearer(&headers)?;
+    let new_key_version = state
+        .rotate_share_kek(&req.share)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    info!(share = %req.share, new_key_version, "Rotated share KEK");
+    Ok(Json(RotateKekResponse {
+        share: req.share,
+        new_key_version,
+    }))
+}
+
+async fn reload_policy_handler(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(req): Json<ReloadPolicyRequest>,
+) -> Result<&'static str, (StatusCode, String)> {
+    state.verify_admin_bearer(&headers)?;
+    let src = match req.cedar_src {
+        Some(s) => s,
+        None => {
+            let path = state.policy_file.as_ref().ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "no policy_file configured on server".into(),
+                )
+            })?;
+            std::fs::read_to_string(path)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        }
+    };
+    state
+        .reload_policy(&src)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    info!("Hot-reloaded Cedar policy engine");
+    Ok("reloaded")
+}
+
+async fn list_sessions_handler(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ActiveSession>>, (StatusCode, String)> {
+    state.verify_admin_bearer(&headers)?;
+    Ok(Json(state.sessions.list_active_sessions()))
+}
+
+async fn verify_audit_handler(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+) -> Result<Json<AuditVerifyResponse>, (StatusCode, String)> {
+    state.verify_admin_bearer(&headers)?;
+    match state.audit.verify_chain() {
+        Ok(verified_entries) => Ok(Json(AuditVerifyResponse {
+            verified_entries,
+            intact: true,
+        })),
+        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+    }
+}
+
+async fn gc_handler(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+) -> Result<Json<GcReport>, (StatusCode, String)> {
+    state.verify_admin_bearer(&headers)?;
+    let report = state
+        .run_gc()
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    info!(?report, "Completed encrypted chunk garbage collection");
+    Ok(Json(report))
+}
+
+async fn recent_audit_handler(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<AuditEvent>>, (StatusCode, String)> {
+    state.verify_admin_bearer(&headers)?;
+    let events = state
+        .audit
+        .recent(100)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(events))
+}
+
+#[derive(Debug, Deserialize)]
+struct AuditExportQuery {
+    #[serde(default)]
+    since_id: i64,
+    #[serde(default = "default_export_limit")]
+    limit: usize,
+}
+
+fn default_export_limit() -> usize {
+    1000
+}
+
+async fn export_audit_handler(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(q): Query<AuditExportQuery>,
+) -> Result<(HeaderMap, String), (StatusCode, String)> {
+    state.verify_admin_bearer(&headers)?;
+    let limit = q.limit.clamp(1, 10_000);
+    let ndjson = state
+        .audit
+        .export_jsonl_since(q.since_id, limit)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        "Content-Type",
+        "application/x-ndjson; charset=utf-8".parse().unwrap(),
+    );
+    Ok((resp_headers, ndjson))
+}
+
+async fn prometheus_metrics_handler(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+) -> Result<(HeaderMap, String), (StatusCode, String)> {
+    state.verify_admin_bearer(&headers)?;
+    let active_sessions = state.sessions.list_active_sessions().len();
+    let shares_total = state.metadata.list_shares().map(|v| v.len()).unwrap_or(0);
+    let scim_users_total = state
+        .directory
+        .list_users(None)
+        .map(|v| v.len())
+        .unwrap_or(0);
+    let scim_groups_total = state
+        .directory
+        .list_groups(None)
+        .map(|v| v.len())
+        .unwrap_or(0);
+    let body = state.metrics.render_prometheus(
+        active_sessions,
+        shares_total,
+        scim_users_total,
+        scim_groups_total,
+    );
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        "Content-Type",
+        "text/plain; version=0.0.4; charset=utf-8".parse().unwrap(),
+    );
+    Ok((resp_headers, body))
+}
+
+async fn admin_overview_handler(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state.verify_admin_bearer(&headers)?;
+
+    let shares_raw = state
+        .metadata
+        .list_shares()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let ks = state.keystore.read().expect("keystore lock poisoned");
+    let shares: Vec<serde_json::Value> = shares_raw
+        .into_iter()
+        .map(|s| {
+            let kek_version = ks.latest_kek(&s.name).map(|k| k.version()).unwrap_or(0);
+            serde_json::json!({
+                "name": s.name,
+                "classification": format!("{:?}", s.default_classification),
+                "compartment": s.default_compartment,
+                "kek_version": kek_version
+            })
+        })
+        .collect();
+    drop(ks);
+
+    let directory_users = state
+        .directory
+        .list_users(None)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let directory_groups = state
+        .directory
+        .list_groups(None)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let active_sessions = state.sessions.list_active_sessions();
+    let policy_src = state
+        .policy_src
+        .read()
+        .expect("policy_src lock poisoned")
+        .clone();
+
+    let (audit_entries, audit_intact) = match state.audit.verify_chain() {
+        Ok(n) => (n, true),
+        Err(_) => (0, false),
+    };
+
+    Ok(Json(serde_json::json!({
+        "shares": shares,
+        "directory_users": directory_users,
+        "directory_groups": directory_groups,
+        "active_sessions": active_sessions,
+        "policy_src": policy_src,
+        "audit_entries": audit_entries,
+        "audit_intact": audit_intact
+    })))
+}
+
+/// Helper to bind a QUIC endpoint with mandatory mTLS on `addr`.
+pub fn bind_quic_endpoint(
+    state: &ServerState,
+    addr: SocketAddr,
+    dns_names: &[String],
+) -> Result<Endpoint> {
+    let mut ips = vec![addr.ip()];
+    if addr.ip().is_unspecified() {
+        ips.push(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    }
+    let server_cfg = state.build_quic_server_config(dns_names, &ips)?;
+    Ok(Endpoint::server(server_cfg, addr)?)
+}

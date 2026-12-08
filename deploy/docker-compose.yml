@@ -1,0 +1,98 @@
+# BastionFS Full Local Zero Trust Stack:
+# - BastionFS Server (QUIC/mTLS :4433/udp + HTTPS Auth/Admin/SCIM :8443/tcp)
+# - MinIO (S3-compatible object store for encrypted chunks)
+# - Authentik (On-prem OIDC + SCIM 2.0 Identity Provider, air-gap capable)
+#
+# Usage:
+#   BASTION_ADMIN_TOKEN=$(openssl rand -hex 24) \
+#   BASTION_SCIM_TOKEN=$(openssl rand -hex 24) \
+#   BASTION_MASTER_KEY=$(openssl rand -hex 32) \
+#   AUTHENTIK_SECRET_KEY=$(openssl rand -hex 32) \
+#   docker compose -f deploy/docker-compose.yml up -d
+
+services:
+  bastionfs:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    ports:
+      - "4433:4433/udp"
+      - "8443:8443/tcp"
+    environment:
+      RUST_LOG: "info"
+      BASTION_ADMIN_TOKEN: "${BASTION_ADMIN_TOKEN:?set BASTION_ADMIN_TOKEN}"
+      BASTION_SCIM_TOKEN: "${BASTION_SCIM_TOKEN:?set BASTION_SCIM_TOKEN}"
+      BASTION_MASTER_KEY: "${BASTION_MASTER_KEY:?set BASTION_MASTER_KEY (64 hex chars)}"
+    volumes:
+      - bastion_data:/var/lib/bastionfs
+      - ../config/policies.cedar:/etc/bastionfs/policies.cedar:ro
+      - ../config/server.example.toml:/etc/bastionfs/server.toml:ro
+    depends_on:
+      - minio
+    restart: unless-stopped
+
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    environment:
+      MINIO_ROOT_USER: "${MINIO_ROOT_USER:-bastionminio}"
+      MINIO_ROOT_PASSWORD: "${MINIO_ROOT_PASSWORD:-change-me-strong-password}"
+    volumes:
+      - minio_data:/data
+    restart: unless-stopped
+
+  authentik-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: authentik
+      POSTGRES_USER: authentik
+      POSTGRES_PASSWORD: "${AUTHENTIK_PG_PASS:-authentik-local-pass}"
+    volumes:
+      - authentik_db:/var/lib/postgresql/data
+    restart: unless-stopped
+
+  authentik-redis:
+    image: redis:7-alpine
+    command: --save 60 1 --loglevel warning
+    restart: unless-stopped
+
+  authentik-server:
+    image: ghcr.io/goauthentik/server:2024.12
+    command: server
+    ports:
+      - "9443:9443"
+      - "9080:9000"
+    environment:
+      AUTHENTIK_REDIS__HOST: authentik-redis
+      AUTHENTIK_POSTGRESQL__HOST: authentik-db
+      AUTHENTIK_POSTGRESQL__USER: authentik
+      AUTHENTIK_POSTGRESQL__NAME: authentik
+      AUTHENTIK_POSTGRESQL__PASSWORD: "${AUTHENTIK_PG_PASS:-authentik-local-pass}"
+      AUTHENTIK_SECRET_KEY: "${AUTHENTIK_SECRET_KEY:?set AUTHENTIK_SECRET_KEY}"
+    depends_on:
+      - authentik-db
+      - authentik-redis
+    restart: unless-stopped
+
+  authentik-worker:
+    image: ghcr.io/goauthentik/server:2024.12
+    command: worker
+    environment:
+      AUTHENTIK_REDIS__HOST: authentik-redis
+      AUTHENTIK_POSTGRESQL__HOST: authentik-db
+      AUTHENTIK_POSTGRESQL__USER: authentik
+      AUTHENTIK_POSTGRESQL__NAME: authentik
+      AUTHENTIK_POSTGRESQL__PASSWORD: "${AUTHENTIK_PG_PASS:-authentik-local-pass}"
+      AUTHENTIK_SECRET_KEY: "${AUTHENTIK_SECRET_KEY:?set AUTHENTIK_SECRET_KEY}"
+    depends_on:
+      - authentik-db
+      - authentik-redis
+    restart: unless-stopped
+
+volumes:
+  bastion_data:
+  minio_data:
+  authentik_db:

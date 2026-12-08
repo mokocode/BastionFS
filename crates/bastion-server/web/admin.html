@@ -1,0 +1,520 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>BastionFS — Zero Trust Admin Console</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --panel: #111827;
+      --panel-2: #162033;
+      --border: #1f2937;
+      --text: #e5e7eb;
+      --muted: #9ca3af;
+      --accent: #38bdf8;
+      --ok: #10b981;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 14px;
+      line-height: 1.5;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 14px 24px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 16px;
+      letter-spacing: 0.3px;
+    }
+    .brand-badge {
+      background: rgba(56, 189, 248, 0.15);
+      color: var(--accent);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .auth-bar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    input[type="password"], input[type="text"] {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 7px 10px;
+      border-radius: 6px;
+      font-family: var(--mono);
+      font-size: 12px;
+      width: 240px;
+    }
+    button {
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      padding: 7px 12px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    button:hover { border-color: var(--accent); color: var(--accent); }
+    button.primary {
+      background: rgba(56, 189, 248, 0.16);
+      border-color: rgba(56, 189, 248, 0.5);
+      color: var(--accent);
+    }
+    button.danger {
+      background: rgba(239, 68, 68, 0.14);
+      border-color: rgba(239, 68, 68, 0.45);
+      color: #fca5a5;
+    }
+    button.danger:hover { background: rgba(239, 68, 68, 0.25); }
+    main { max-width: 1260px; margin: 22px auto; padding: 0 20px 48px; }
+    .toast {
+      display: none;
+      margin-bottom: 16px;
+      padding: 10px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      font-size: 13px;
+    }
+    .toast.ok { display: block; border-color: rgba(16,185,129,0.5); color: #6ee7b7; }
+    .toast.err { display: block; border-color: rgba(239,68,68,0.5); color: #fca5a5; }
+    .kpis {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 14px;
+      margin-bottom: 20px;
+    }
+    .kpi {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+    }
+    .kpi-label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.6px; }
+    .kpi-val { font-size: 24px; font-weight: 700; margin-top: 4px; }
+    .tabs {
+      display: flex;
+      gap: 6px;
+      margin-bottom: 16px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 8px;
+      flex-wrap: wrap;
+    }
+    .tab {
+      background: transparent;
+      border: 1px solid transparent;
+      color: var(--muted);
+      padding: 6px 12px;
+    }
+    .tab.active {
+      background: var(--panel-2);
+      border-color: var(--border);
+      color: var(--accent);
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+      margin-bottom: 16px;
+    }
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 12px;
+      gap: 12px;
+    }
+    h2 { margin: 0; font-size: 15px; font-weight: 600; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td {
+      text-align: left;
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: middle;
+    }
+    th { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; }
+    .mono { font-family: var(--mono); font-size: 12px; }
+    .pill {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .pill.ok { background: rgba(16,185,129,0.16); color: #6ee7b7; }
+    .pill.warn { background: rgba(245,158,11,0.16); color: #fcd34d; }
+    .pill.danger { background: rgba(239,68,68,0.16); color: #fca5a5; }
+    .pill.info { background: rgba(56,189,248,0.16); color: #7dd3fc; }
+    textarea {
+      width: 100%;
+      min-height: 280px;
+      background: var(--bg);
+      color: #e2e8f0;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      font-family: var(--mono);
+      font-size: 12px;
+      line-height: 1.5;
+      resize: vertical;
+    }
+    .hidden { display: none; }
+    .empty { color: var(--muted); text-align: center; padding: 24px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>BastionFS</span>
+      <span class="brand-badge">ZERO TRUST ADMIN</span>
+    </div>
+    <div class="auth-bar">
+      <input id="tokenInput" type="password" placeholder="BASTION_ADMIN_TOKEN" />
+      <button class="primary" onclick="unlock()">Connect</button>
+      <button onclick="refreshAll()">Refresh</button>
+      <button onclick="lock()">Lock</button>
+    </div>
+  </header>
+
+  <main>
+    <div id="toast" class="toast"></div>
+
+    <div class="kpis">
+      <div class="kpi">
+        <div class="kpi-label">Active mTLS Sessions</div>
+        <div id="kpiSessions" class="kpi-val">—</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Configured Shares</div>
+        <div id="kpiShares" class="kpi-val">—</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">SCIM Users / Groups</div>
+        <div id="kpiScim" class="kpi-val">—</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Audit Hash Chain</div>
+        <div id="kpiAudit" class="kpi-val">—</div>
+      </div>
+    </div>
+
+    <div class="tabs">
+      <button class="tab active" onclick="showTab('shares', this)">Shares &amp; Keys</button>
+      <button class="tab" onclick="showTab('sessions', this)">Active Sessions</button>
+      <button class="tab" onclick="showTab('scim', this)">SCIM Directory</button>
+      <button class="tab" onclick="showTab('policy', this)">Cedar Policies</button>
+      <button class="tab" onclick="showTab('audit', this)">Audit Log</button>
+    </div>
+
+    <section id="tab-shares" class="card">
+      <div class="card-head">
+        <h2>Shares &amp; Envelope Encryption Keys</h2>
+        <button class="primary" onclick="runGc()">Run Safe GC</button>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>Share</th>
+            <th>Default Classification</th>
+            <th>Compartment</th>
+            <th>Active KEK</th>
+            <th>Action</th>
+          </tr>
+        </thead>
+        <tbody id="sharesBody"><tr><td colspan="5" class="empty">Enter admin token to load.</td></tr></tbody>
+      </table>
+    </section>
+
+    <section id="tab-sessions" class="card hidden">
+      <div class="card-head">
+        <h2>Active mTLS Sessions</h2>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>Subject</th>
+            <th>IdP</th>
+            <th>Groups</th>
+            <th>Clearance</th>
+            <th>Hardware Key</th>
+            <th>Expires</th>
+            <th>Action</th>
+          </tr>
+        </thead>
+        <tbody id="sessionsBody"><tr><td colspan="7" class="empty">No data.</td></tr></tbody>
+      </table>
+    </section>
+
+    <section id="tab-scim" class="card hidden">
+      <div class="card-head">
+        <h2>SCIM 2.0 Provisioned Users</h2>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>User Name</th>
+            <th>Status</th>
+            <th>Clearance</th>
+            <th>Compartments</th>
+            <th>Updated</th>
+          </tr>
+        </thead>
+        <tbody id="scimUsersBody"><tr><td colspan="5" class="empty">No data.</td></tr></tbody>
+      </table>
+      <div class="card-head" style="margin-top:20px;">
+        <h2>SCIM 2.0 Provisioned Groups</h2>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>Display Name</th>
+            <th>Member Count</th>
+            <th>Updated</th>
+          </tr>
+        </thead>
+        <tbody id="scimGroupsBody"><tr><td colspan="3" class="empty">No data.</td></tr></tbody>
+      </table>
+    </section>
+
+    <section id="tab-policy" class="card hidden">
+      <div class="card-head">
+        <h2>Live Cedar Policies (Hot-Reloadable)</h2>
+        <button class="primary" onclick="reloadPolicy()">Validate &amp; Hot-Reload</button>
+      </div>
+      <textarea id="policyEditor" spellcheck="false" placeholder="Cedar policies will load here..."></textarea>
+    </section>
+
+    <section id="tab-audit" class="card hidden">
+      <div class="card-head">
+        <h2>Tamper-Evident Audit Log (Latest 100)</h2>
+        <button class="primary" onclick="verifyAudit()">Verify Hash Chain</button>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>Timestamp</th>
+            <th>Decision</th>
+            <th>Subject</th>
+            <th>Action</th>
+            <th>Share : Path</th>
+            <th>Device</th>
+          </tr>
+        </thead>
+        <tbody id="auditBody"><tr><td colspan="6" class="empty">No data.</td></tr></tbody>
+      </table>
+    </section>
+  </main>
+
+  <script>
+    let adminToken = sessionStorage.getItem("bastion_admin_token") || "";
+    if (adminToken) {
+      document.getElementById("tokenInput").value = adminToken;
+    }
+
+    function toast(msg, isErr = false) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.className = "toast " + (isErr ? "err" : "ok");
+    }
+
+    function showTab(name, btn) {
+      for (const s of document.querySelectorAll("section[id^='tab-']")) s.classList.add("hidden");
+      for (const t of document.querySelectorAll(".tab")) t.classList.remove("active");
+      document.getElementById("tab-" + name).classList.remove("hidden");
+      btn.classList.add("active");
+    }
+
+    function unlock() {
+      adminToken = document.getElementById("tokenInput").value.trim();
+      if (!adminToken) { toast("Please enter BASTION_ADMIN_TOKEN.", true); return; }
+      sessionStorage.setItem("bastion_admin_token", adminToken);
+      refreshAll();
+    }
+
+    function lock() {
+      adminToken = "";
+      sessionStorage.removeItem("bastion_admin_token");
+      document.getElementById("tokenInput").value = "";
+      toast("Session locked. Token cleared from browser tab.");
+    }
+
+    async function api(path, method = "GET", body = null) {
+      const opts = {
+        method,
+        headers: { "Authorization": "Bearer " + adminToken }
+      };
+      if (body !== null) {
+        opts.headers["Content-Type"] = "application/json";
+        opts.body = JSON.stringify(body);
+      }
+      const res = await fetch(path, opts);
+      if (!res.ok) {
+        const txt = await res.text();
+        throw new Error(`HTTP ${res.status}: ${txt}`);
+      }
+      const ct = res.headers.get("content-type") || "";
+      return ct.includes("application/json") ? res.json() : res.text();
+    }
+
+    function esc(s) {
+      return String(s ?? "").replace(/[&<>"']/g, c => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;"
+      }[c]));
+    }
+
+    async function refreshAll() {
+      if (!adminToken) { toast("Enter BASTION_ADMIN_TOKEN and click Connect.", true); return; }
+      try {
+        const [ov, audit] = await Promise.all([
+          api("/v1/admin/overview"),
+          api("/v1/admin/audit/recent")
+        ]);
+        renderOverview(ov);
+        renderAudit(audit);
+        toast("Connected to BastionFS Admin API.");
+      } catch (e) {
+        toast(e.message, true);
+      }
+    }
+
+    function renderOverview(ov) {
+      document.getElementById("kpiSessions").textContent = ov.active_sessions.length;
+      document.getElementById("kpiShares").textContent = ov.shares.length;
+      document.getElementById("kpiScim").textContent = `${ov.directory_users.length} / ${ov.directory_groups.length}`;
+      document.getElementById("kpiAudit").innerHTML = ov.audit_intact
+        ? `<span class="pill ok">INTACT (${ov.audit_entries})</span>`
+        : `<span class="pill danger">TAMPERED!</span>`;
+
+      const sharesBody = document.getElementById("sharesBody");
+      sharesBody.innerHTML = ov.shares.length ? ov.shares.map(s => `
+        <tr>
+          <td class="mono">${esc(s.name)}</td>
+          <td><span class="pill warn">${esc(s.classification)}</span></td>
+          <td class="mono">${esc(s.compartment || "—")}</td>
+          <td class="mono">v${esc(s.kek_version)}</td>
+          <td><button onclick="rotateKek('${esc(s.name)}')">Rotate KEK</button></td>
+        </tr>
+      `).join("") : `<tr><td colspan="5" class="empty">No shares configured.</td></tr>`;
+
+      const sessBody = document.getElementById("sessionsBody");
+      sessBody.innerHTML = ov.active_sessions.length ? ov.active_sessions.map(s => `
+        <tr>
+          <td class="mono">${esc(s.subject)}</td>
+          <td>${esc(s.idp_name)}</td>
+          <td class="mono">${esc((s.groups || []).join(", "))}</td>
+          <td>${esc(s.clearance)}</td>
+          <td>${s.device_hardware_backed ? '<span class="pill ok">TPM/HW</span>' : '<span class="pill warn">SW</span>'}</td>
+          <td class="mono">${esc(s.expires_at)}</td>
+          <td><button class="danger" onclick="revokeSession('${esc(s.session_id)}')">Revoke</button></td>
+        </tr>
+      `).join("") : `<tr><td colspan="7" class="empty">No active sessions.</td></tr>`;
+
+      const uBody = document.getElementById("scimUsersBody");
+      uBody.innerHTML = ov.directory_users.length ? ov.directory_users.map(u => `
+        <tr>
+          <td class="mono">${esc(u.user_name)}</td>
+          <td>${u.active ? '<span class="pill ok">ACTIVE</span>' : '<span class="pill danger">DEACTIVATED</span>'}</td>
+          <td>${esc(u.clearance)}</td>
+          <td class="mono">${esc((u.compartments || []).join(", ") || "—")}</td>
+          <td class="mono">${esc(u.updated_at)}</td>
+        </tr>
+      `).join("") : `<tr><td colspan="5" class="empty">No SCIM users provisioned yet.</td></tr>`;
+
+      const gBody = document.getElementById("scimGroupsBody");
+      gBody.innerHTML = ov.directory_groups.length ? ov.directory_groups.map(g => `
+        <tr>
+          <td class="mono">${esc(g.display_name)}</td>
+          <td>${esc((g.member_ids || []).length)}</td>
+          <td class="mono">${esc(g.updated_at)}</td>
+        </tr>
+      `).join("") : `<tr><td colspan="3" class="empty">No SCIM groups provisioned yet.</td></tr>`;
+
+      if (ov.policy_src) {
+        document.getElementById("policyEditor").value = ov.policy_src;
+      }
+    }
+
+    function renderAudit(events) {
+      const body = document.getElementById("auditBody");
+      body.innerHTML = events.length ? events.map(e => `
+        <tr>
+          <td class="mono">${esc(e.timestamp)}</td>
+          <td>${e.allowed ? '<span class="pill ok">ALLOW</span>' : '<span class="pill danger">DENY</span>'}</td>
+          <td class="mono">${esc(e.subject)}</td>
+          <td class="mono">${esc(e.action)}</td>
+          <td class="mono">${esc(e.share)}:${esc(e.path)}</td>
+          <td class="mono">${esc(e.device_id)}</td>
+        </tr>
+      `).join("") : `<tr><td colspan="6" class="empty">No audit events recorded yet.</td></tr>`;
+    }
+
+    async function revokeSession(id) {
+      try {
+        const res = await api("/v1/admin/revoke", "POST", { session_id: id, subject: null });
+        toast(`Revoked ${res.revoked_count} session(s).`);
+        refreshAll();
+      } catch (e) { toast(e.message, true); }
+    }
+
+    async function rotateKek(share) {
+      try {
+        const res = await api("/v1/admin/rotate-kek", "POST", { share });
+        toast(`Rotated share '${res.share}' KEK to v${res.new_key_version}.`);
+        refreshAll();
+      } catch (e) { toast(e.message, true); }
+    }
+
+    async function reloadPolicy() {
+      try {
+        const cedar_src = document.getElementById("policyEditor").value;
+        await api("/v1/admin/reload-policy", "POST", { cedar_src });
+        toast("Cedar policies validated and hot-reloaded without dropping QUIC connections.");
+      } catch (e) { toast(e.message, true); }
+    }
+
+    async function verifyAudit() {
+      try {
+        const res = await api("/v1/admin/audit/verify");
+        toast(`Audit chain verified: ${res.verified_entries} entries, intact=${res.intact}.`);
+        refreshAll();
+      } catch (e) { toast(e.message, true); }
+    }
+
+    async function runGc() {
+      try {
+        const res = await api("/v1/admin/gc", "POST");
+        toast(`GC complete: scanned=${res.scanned_chunks}, retained=${res.retained_chunks}, deleted=${res.deleted_chunks}.`);
+      } catch (e) { toast(e.message, true); }
+    }
+
+    if (adminToken) refreshAll();
+  </script>
+</body>
+</html>

@@ -1,0 +1,23 @@
+[package]
+name = "bastion-crypto"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aes-gcm.workspace = true
+async-trait.workspace = true
+bastion-proto = { path = "../bastion-proto" }
+hex.workspace = true
+rand.workspace = true
+rcgen.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+time.workspace = true
+uuid.workspace = true
+x509-parser.workspace = true
+zeroize.workspace = true

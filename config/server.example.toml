@@ -1,0 +1,64 @@
+# BastionFS Server Configuration (Example)
+
+[server]
+listen_quic = "0.0.0.0:4433"
+listen_auth_http = "127.0.0.1:8443"
+# Set to true to enable native HTTPS (TLS 1.3) on the Auth/Admin/SCIM API (recommended without a reverse proxy)
+auth_tls_enabled = true
+data_dir = "/var/lib/bastionfs/chunks"
+metadata_db = "/var/lib/bastionfs/metadata.sqlite"
+directory_db = "/var/lib/bastionfs/directory.sqlite"
+audit_db = "/var/lib/bastionfs/audit.sqlite"
+policy_file = "/etc/bastionfs/policies.cedar"
+pki_dir = "/var/lib/bastionfs/pki"
+
+# Set via environment variables in production (separate tokens for least privilege)
+# admin_token = "replace-with-strong-random-token"   # BASTION_ADMIN_TOKEN (/v1/admin/*)
+# scim_token  = "replace-with-scim-bearer-token"     # BASTION_SCIM_TOKEN  (/scim/v2/*)
+
+# Set to true in fully isolated / air-gapped networks
+air_gapped = false
+
+[session]
+# Short-lived mTLS client certificates (seconds)
+cert_ttl_secs = 14400 # 4 hours
+
+[pki]
+# Optional: Delegate client CSR signing to an external PKI (HashiCorp Vault PKI, step-ca, EJBCA, HSM)
+# external_signer_url = "https://vault.internal.example/v1/pki/sign/bastionfs"
+# external_signer_token = "..."  # or env var BASTION_EXTERNAL_SIGNER_TOKEN
+
+# Optional: BYO-PKI / smartcard / corporate CA (clients can connect directly over QUIC/mTLS without /v1/auth/exchange)
+# trusted_client_ca_paths = ["/etc/bastionfs/corp-smartcard-root.pem"]
+external_mtls_hardware_backed = true
+
+# Optional: S3 / MinIO / Ceph RGW object storage for encrypted chunks (replaces local disk chunk directory)
+# [s3]
+# endpoint = "http://minio:9000"
+# bucket = "bastionfs"
+# region = "eu-north-1"
+# prefix = "chunks"
+# access_key = "bastionminio"
+# secret_key = "change-me-strong-password"
+
+# --- Example 1: Authentik (on-prem or air-gapped) ---
+[[idp]]
+name = "authentik-internal"
+kind = "authentik"
+issuer = "https://auth.internal.example/application/o/bastionfs/"
+audience = "bastionfs"
+groups_claim = "groups"
+# Optional in air-gapped mode: local JWKS file instead of outbound HTTP discovery
+# static_jwks_path = "/etc/bastionfs/authentik-jwks.json"
+
+# --- Example 2: Microsoft Entra ID ---
+[[idp]]
+name = "entra-corp"
+kind = "entra_id"
+issuer = "https://login.microsoftonline.com/<TENANT_ID>/v2.0"
+audience = "api://<CLIENT_ID>"
+groups_claim = "groups"
+# Handle Entra ID group overage (>200 groups) via Microsoft Graph or SCIM 2.0
+entra_group_overage_enabled = true
+# Enforce Entra Continuous Access Evaluation (CAE)
+entra_cae_enabled = true
