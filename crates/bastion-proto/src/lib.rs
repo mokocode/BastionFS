@@ -150,6 +150,16 @@ pub enum FsResponse {
     Error(ProtoError),
 }
 
+/// Cryptographic proof binding a client PKCS#10 CSR to a hardware-backed device key
+/// (TPM 2.0, YubiKey PIV, Apple Secure Enclave, or enterprise device attestation CA).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HardwareAttestation {
+    /// Device attestation certificate (PEM) signed by a trusted enterprise/manufacturer Attestation CA.
+    pub attestation_cert_pem: String,
+    /// Hex-encoded ECDSA-P256-SHA256 signature by the attestation key over `csr_pem`.
+    pub csr_signature_hex: String,
+}
+
 /// Request sent to `POST /v1/auth/exchange` to trade an OIDC ID token
 /// for a short-lived mTLS client certificate.
 ///
@@ -165,6 +175,9 @@ pub struct AuthExchangeRequest {
     /// signs the CSR and returns `client_key_pem: None`.
     #[serde(default)]
     pub csr_pem: Option<String>,
+    /// Optional cryptographic hardware attestation proving the CSR came from a trusted hardware device.
+    #[serde(default)]
+    pub hardware_attestation: Option<HardwareAttestation>,
 }
 
 /// Response from `POST /v1/auth/exchange`.

@@ -1,3 +1,4 @@
+pub mod key_provider;
 pub mod keystore;
 pub mod pki;
 

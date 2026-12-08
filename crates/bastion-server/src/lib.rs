@@ -13,6 +13,7 @@ use axum::{
 use bastion_auth::{ActiveSession, OidcVerifier, SessionManager};
 use bastion_crypto::{
     EnvelopeCipher,
+    key_provider::verify_hardware_attestation,
     keystore::SealedKeyStore,
     pki::{
         CertificateAuthority, PeerCertIdentity, extract_peer_identity_from_der, parse_certs_pem,
@@ -26,7 +27,7 @@ use bastion_proto::{
     RevokeRequest, RevokeResponse, RotateKekRequest, RotateKekResponse, read_frame, write_frame,
 };
 use bastion_storage::{
-    AuditEvent, AuditLog, ChunkStore, DirectoryStore, SqliteMetadataStore, StorageError,
+    AuditEvent, AuditLog, ChunkStore, IdentityDirectory, MetadataStore, StorageError,
 };
 use chrono::Utc;
 use metrics::ServerMetrics;
@@ -50,14 +51,18 @@ pub struct ServerState {
     pub extra_trusted_client_cas_pem: Vec<String>,
     /// Whether BYO-PKI / external CA client certs (e.g. corporate smartcards) satisfy `device_hardware_backed`.
     pub external_mtls_hardware_backed: bool,
+    /// When true, `device_hardware_backed` is only granted after cryptographic attestation verification.
+    pub require_verified_attestation: bool,
+    /// Trusted Hardware Attestation Root CAs (PEM) for TPM 2.0 / YubiKey / Secure Enclave verification.
+    pub trusted_attestation_cas_pem: Vec<String>,
     pub oidc: OidcVerifier,
     pub sessions: SessionManager,
     pub policy: RwLock<PolicyEngine>,
     pub policy_src: RwLock<String>,
     pub policy_file: Option<PathBuf>,
     pub chunks: Arc<dyn ChunkStore>,
-    pub metadata: SqliteMetadataStore,
-    pub directory: DirectoryStore,
+    pub metadata: Arc<dyn MetadataStore>,
+    pub directory: Arc<dyn IdentityDirectory>,
     pub audit: AuditLog,
     pub keystore: RwLock<SealedKeyStore>,
     pub admin_token: Option<String>,
@@ -75,8 +80,8 @@ impl ServerState {
         policy: PolicyEngine,
         policy_file: Option<PathBuf>,
         chunks: Arc<dyn ChunkStore>,
-        metadata: SqliteMetadataStore,
-        directory: DirectoryStore,
+        metadata: Arc<dyn MetadataStore>,
+        directory: Arc<dyn IdentityDirectory>,
         audit: AuditLog,
         keystore: SealedKeyStore,
         admin_token: Option<String>,
@@ -87,6 +92,8 @@ impl ServerState {
             ca,
             extra_trusted_client_cas_pem: Vec::new(),
             external_mtls_hardware_backed: true,
+            require_verified_attestation: false,
+            trusted_attestation_cas_pem: Vec::new(),
             oidc,
             sessions,
             policy: RwLock::new(policy),
@@ -112,6 +119,16 @@ impl ServerState {
     pub fn with_trusted_client_cas(mut self, cas_pem: Vec<String>, hardware_backed: bool) -> Self {
         self.extra_trusted_client_cas_pem = cas_pem;
         self.external_mtls_hardware_backed = hardware_backed;
+        self
+    }
+
+    pub fn with_hardware_attestation(
+        mut self,
+        require_verified: bool,
+        trusted_attestation_cas_pem: Vec<String>,
+    ) -> Self {
+        self.require_verified_attestation = require_verified;
+        self.trusted_attestation_cas_pem = trusted_attestation_cas_pem;
         self
     }
 
@@ -902,6 +919,26 @@ async fn auth_exchange_handler(
         None => (identity.groups, identity.clearance, identity.compartments),
     };
 
+    // Enforce cryptographic hardware attestation when `require_verified_attestation` is enabled.
+    // Prevents clients from spoofing `device_hardware_backed: true` using software keys.
+    let verified_hardware_backed = if state.require_verified_attestation {
+        match (req.csr_pem.as_deref(), req.hardware_attestation.as_ref()) {
+            (Some(csr_pem), Some(att)) => {
+                match verify_hardware_attestation(csr_pem, att, &state.trusted_attestation_cas_pem)
+                {
+                    Ok(()) => true,
+                    Err(e) => {
+                        warn!(subject = %identity.subject, error = %e, "Hardware attestation failed; downgrading session to software-backed");
+                        false
+                    }
+                }
+            }
+            _ => false,
+        }
+    } else {
+        req.device_hardware_backed
+    };
+
     let session = state.sessions.create_session(
         identity.subject.clone(),
         identity.idp_name,
@@ -909,7 +946,7 @@ async fn auth_exchange_handler(
         clearance,
         compartments,
         req.device_id,
-        req.device_hardware_backed,
+        verified_hardware_backed,
         state.cert_ttl_secs,
     );
 

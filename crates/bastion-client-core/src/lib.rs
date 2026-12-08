@@ -4,7 +4,10 @@ pub mod oidc_login;
 
 use async_trait::async_trait;
 use bastion_auth::ActiveSession;
-use bastion_crypto::pki::{generate_client_csr, parse_certs_pem, parse_private_key_pem};
+use bastion_crypto::{
+    key_provider::ClientKeyProvider,
+    pki::{generate_client_csr, parse_certs_pem, parse_private_key_pem},
+};
 use bastion_proto::{
     ALPN_BASTIONFS_V1, AuditVerifyResponse, AuthExchangeRequest, AuthExchangeResponse, FileAttr,
     FileVersion, FsRequest, FsResponse, GcReport, ProtoError, ReloadPolicyRequest, RevokeRequest,
@@ -145,10 +148,40 @@ pub async fn exchange_oidc_token_with_csr(
             device_id,
             device_hardware_backed,
             csr_pem: Some(csr_pem),
+            hardware_attestation: None,
         },
     )
     .await?;
     Ok((resp, client_key_pem))
+}
+
+/// Pluggable key-provider exchange: generates the CSR and optional cryptographic hardware attestation
+/// via `provider` (e.g. `AttestedHardwareKeyProvider` or `SoftwareKeyProvider`).
+pub async fn exchange_oidc_token_with_provider(
+    auth_http_url: &str,
+    ca_cert_pem: Option<&str>,
+    provider: &dyn ClientKeyProvider,
+    idp_name: String,
+    id_token: String,
+    device_id: String,
+) -> Result<(AuthExchangeResponse, String), ClientError> {
+    let material = provider
+        .generate_csr_and_attest("bastionfs-client")
+        .map_err(|e| ClientError::Tls(e.to_string()))?;
+    let resp = exchange_oidc_token_with_ca(
+        auth_http_url,
+        ca_cert_pem,
+        &AuthExchangeRequest {
+            idp_name,
+            id_token,
+            device_id,
+            device_hardware_backed: provider.is_hardware_backed(),
+            csr_pem: Some(material.csr_pem),
+            hardware_attestation: material.hardware_attestation,
+        },
+    )
+    .await?;
+    Ok((resp, material.private_key_pem))
 }
 
 /// Calls the server's Admin Revocation API to immediately revoke a session or user.

@@ -32,6 +32,11 @@ cert_ttl_secs = 14400 # 4 hours
 # trusted_client_ca_paths = ["/etc/bastionfs/corp-smartcard-root.pem"]
 external_mtls_hardware_backed = true
 
+# Optional: Enforce cryptographic hardware attestation (TPM 2.0 / YubiKey / Secure Enclave)
+# Prevents clients from self-asserting `device_hardware_backed = true` with software keys
+require_verified_attestation = false
+# trusted_attestation_ca_paths = ["/etc/bastionfs/enterprise-tpm-attestation-ca.pem"]
+
 # Optional: S3 / MinIO / Ceph RGW object storage for encrypted chunks (replaces local disk chunk directory)
 # [s3]
 # endpoint = "http://minio:9000"

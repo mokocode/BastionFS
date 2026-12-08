@@ -66,6 +66,12 @@ pub struct PkiSection {
     /// Whether BYO-PKI / corporate smartcard certs satisfy Cedar `device_hardware_backed == true`.
     #[serde(default = "default_true")]
     pub external_mtls_hardware_backed: bool,
+    /// When true, `device_hardware_backed` is only granted after cryptographic hardware attestation.
+    #[serde(default)]
+    pub require_verified_attestation: bool,
+    /// Optional list of trusted Hardware Attestation Root CA PEM paths (TPM 2.0 / YubiKey / Secure Enclave).
+    #[serde(default)]
+    pub trusted_attestation_ca_paths: Vec<PathBuf>,
 }
 
 fn default_true() -> bool {
@@ -98,7 +104,7 @@ async fn main() -> Result<()> {
         .nth(1)
         .unwrap_or_else(|| "config/server.example.toml".to_string());
 
-    info!(%config_path, "Starting BastionFS Server (v0.5)");
+    info!(%config_path, "Starting BastionFS Server (v0.9)");
 
     let raw = std::fs::read_to_string(&config_path)?;
     let cfg: ServerConfigFile = toml::from_str(&raw)?;
@@ -132,6 +138,11 @@ async fn main() -> Result<()> {
         extra_cas_pem.push(std::fs::read_to_string(path)?);
     }
 
+    let mut attestation_cas_pem = Vec::new();
+    for path in &cfg.pki.trusted_attestation_ca_paths {
+        attestation_cas_pem.push(std::fs::read_to_string(path)?);
+    }
+
     let policy_src = std::fs::read_to_string(&cfg.server.policy_file)?;
     let policy_engine = PolicyEngine::from_cedar_src(&policy_src)?;
     let oidc = OidcVerifier::new(cfg.idp.clone(), cfg.server.air_gapped)?;
@@ -146,13 +157,13 @@ async fn main() -> Result<()> {
             Arc::new(CachedChunkStore::new(disk_chunks, 256))
         }
     };
-    let metadata = SqliteMetadataStore::open(&cfg.server.metadata_db)?;
+    let metadata = Arc::new(SqliteMetadataStore::open(&cfg.server.metadata_db)?);
     let directory_path = cfg
         .server
         .directory_db
         .clone()
         .unwrap_or_else(|| cfg.server.data_dir.join("directory.sqlite"));
-    let directory = DirectoryStore::open(&directory_path)?;
+    let directory = Arc::new(DirectoryStore::open(&directory_path)?);
     let audit = AuditLog::open(&cfg.server.audit_db)?;
     let verified = audit.verify_chain()?;
 
@@ -184,7 +195,8 @@ async fn main() -> Result<()> {
             scim_token,
             cfg.session.cert_ttl_secs,
         )
-        .with_trusted_client_cas(extra_cas_pem, cfg.pki.external_mtls_hardware_backed),
+        .with_trusted_client_cas(extra_cas_pem, cfg.pki.external_mtls_hardware_backed)
+        .with_hardware_attestation(cfg.pki.require_verified_attestation, attestation_cas_pem),
     );
 
     if cfg.share.is_empty() {

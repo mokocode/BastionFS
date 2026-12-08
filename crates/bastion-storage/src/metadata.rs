@@ -13,6 +13,49 @@ pub struct ShareInfo {
     pub default_compartment: String,
 }
 
+/// Pluggable metadata store trait (implemented by `SqliteMetadataStore`; ready for PostgreSQL HA).
+pub trait MetadataStore: Send + Sync {
+    fn create_share(
+        &self,
+        name: &str,
+        default_classification: Classification,
+        default_compartment: &str,
+    ) -> Result<ShareInfo, StorageError>;
+    fn list_shares(&self) -> Result<Vec<ShareInfo>, StorageError>;
+    fn get_share(&self, name: &str) -> Result<ShareInfo, StorageError>;
+    fn stat(&self, share: &str, raw_path: &str) -> Result<FileAttr, StorageError>;
+    fn readdir(&self, share: &str, raw_path: &str) -> Result<Vec<FileAttr>, StorageError>;
+    fn mkdir(&self, share: &str, raw_path: &str) -> Result<FileAttr, StorageError>;
+    fn put_file_chunks(
+        &self,
+        share: &str,
+        raw_path: &str,
+        total_size: u64,
+        chunks: &[ChunkRef],
+    ) -> Result<FileAttr, StorageError>;
+    fn get_file_chunks(
+        &self,
+        share: &str,
+        raw_path: &str,
+    ) -> Result<(FileAttr, Vec<ChunkRef>), StorageError>;
+    fn rename(&self, share: &str, raw_from: &str, raw_to: &str) -> Result<(), StorageError>;
+    fn delete(&self, share: &str, raw_path: &str) -> Result<(), StorageError>;
+    fn list_versions(&self, share: &str, raw_path: &str) -> Result<Vec<FileVersion>, StorageError>;
+    fn get_version_chunks(
+        &self,
+        share: &str,
+        raw_path: &str,
+        version: u64,
+    ) -> Result<(FileAttr, Vec<ChunkRef>), StorageError>;
+    fn restore_version(
+        &self,
+        share: &str,
+        raw_path: &str,
+        version: u64,
+    ) -> Result<FileAttr, StorageError>;
+    fn all_referenced_chunk_hashes(&self) -> Result<HashSet<String>, StorageError>;
+}
+
 /// Normalizes a virtual filesystem path and prevents directory traversal (`..`) or NUL injection.
 pub fn normalize_path(raw: &str) -> Result<String, StorageError> {
     if raw.contains('\0') {
@@ -583,6 +626,76 @@ impl SqliteMetadataStore {
             }
         }
         Ok(set)
+    }
+}
+
+impl MetadataStore for SqliteMetadataStore {
+    fn create_share(
+        &self,
+        name: &str,
+        default_classification: Classification,
+        default_compartment: &str,
+    ) -> Result<ShareInfo, StorageError> {
+        SqliteMetadataStore::create_share(self, name, default_classification, default_compartment)
+    }
+    fn list_shares(&self) -> Result<Vec<ShareInfo>, StorageError> {
+        SqliteMetadataStore::list_shares(self)
+    }
+    fn get_share(&self, name: &str) -> Result<ShareInfo, StorageError> {
+        SqliteMetadataStore::get_share(self, name)
+    }
+    fn stat(&self, share: &str, raw_path: &str) -> Result<FileAttr, StorageError> {
+        SqliteMetadataStore::stat(self, share, raw_path)
+    }
+    fn readdir(&self, share: &str, raw_path: &str) -> Result<Vec<FileAttr>, StorageError> {
+        SqliteMetadataStore::readdir(self, share, raw_path)
+    }
+    fn mkdir(&self, share: &str, raw_path: &str) -> Result<FileAttr, StorageError> {
+        SqliteMetadataStore::mkdir(self, share, raw_path)
+    }
+    fn put_file_chunks(
+        &self,
+        share: &str,
+        raw_path: &str,
+        total_size: u64,
+        chunks: &[ChunkRef],
+    ) -> Result<FileAttr, StorageError> {
+        SqliteMetadataStore::put_file_chunks(self, share, raw_path, total_size, chunks)
+    }
+    fn get_file_chunks(
+        &self,
+        share: &str,
+        raw_path: &str,
+    ) -> Result<(FileAttr, Vec<ChunkRef>), StorageError> {
+        SqliteMetadataStore::get_file_chunks(self, share, raw_path)
+    }
+    fn rename(&self, share: &str, raw_from: &str, raw_to: &str) -> Result<(), StorageError> {
+        SqliteMetadataStore::rename(self, share, raw_from, raw_to)
+    }
+    fn delete(&self, share: &str, raw_path: &str) -> Result<(), StorageError> {
+        SqliteMetadataStore::delete(self, share, raw_path)
+    }
+    fn list_versions(&self, share: &str, raw_path: &str) -> Result<Vec<FileVersion>, StorageError> {
+        SqliteMetadataStore::list_versions(self, share, raw_path)
+    }
+    fn get_version_chunks(
+        &self,
+        share: &str,
+        raw_path: &str,
+        version: u64,
+    ) -> Result<(FileAttr, Vec<ChunkRef>), StorageError> {
+        SqliteMetadataStore::get_version_chunks(self, share, raw_path, version)
+    }
+    fn restore_version(
+        &self,
+        share: &str,
+        raw_path: &str,
+        version: u64,
+    ) -> Result<FileAttr, StorageError> {
+        SqliteMetadataStore::restore_version(self, share, raw_path, version)
+    }
+    fn all_referenced_chunk_hashes(&self) -> Result<HashSet<String>, StorageError> {
+        SqliteMetadataStore::all_referenced_chunk_hashes(self)
     }
 }
 

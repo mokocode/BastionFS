@@ -40,6 +40,57 @@ pub struct EffectiveDirectoryUser {
     pub compartments: Vec<String>,
 }
 
+/// Pluggable SCIM identity directory trait (implemented by `DirectoryStore`; ready for PostgreSQL HA).
+pub trait IdentityDirectory: Send + Sync {
+    fn create_user(
+        &self,
+        external_id: Option<String>,
+        user_name: String,
+        display_name: Option<String>,
+        active: bool,
+        clearance: i64,
+        compartments: Vec<String>,
+    ) -> Result<DirectoryUser, StorageError>;
+    fn get_user(&self, id: &str) -> Result<DirectoryUser, StorageError>;
+    fn list_users(&self, filter_username: Option<&str>)
+    -> Result<Vec<DirectoryUser>, StorageError>;
+    fn update_user(&self, user: &DirectoryUser) -> Result<DirectoryUser, StorageError>;
+    fn delete_user(&self, id: &str) -> Result<DirectoryUser, StorageError>;
+    fn create_group(
+        &self,
+        external_id: Option<String>,
+        display_name: String,
+        member_ids: Vec<String>,
+    ) -> Result<DirectoryGroup, StorageError>;
+    fn get_group(&self, id: &str) -> Result<DirectoryGroup, StorageError>;
+    fn list_groups(
+        &self,
+        filter_display_name: Option<&str>,
+    ) -> Result<Vec<DirectoryGroup>, StorageError>;
+    fn replace_group(
+        &self,
+        id: &str,
+        external_id: Option<String>,
+        display_name: String,
+        member_ids: Vec<String>,
+    ) -> Result<DirectoryGroup, StorageError>;
+    fn add_group_members(
+        &self,
+        group_id: &str,
+        user_ids: &[String],
+    ) -> Result<DirectoryGroup, StorageError>;
+    fn remove_group_members(
+        &self,
+        group_id: &str,
+        user_ids: &[String],
+    ) -> Result<DirectoryGroup, StorageError>;
+    fn delete_group(&self, id: &str) -> Result<(), StorageError>;
+    fn resolve_effective_identity(
+        &self,
+        user_name: &str,
+    ) -> Result<Option<EffectiveDirectoryUser>, StorageError>;
+}
+
 /// SQLite WAL-backed identity directory populated via SCIM 2.0 (Entra ID / Authentik).
 pub struct DirectoryStore {
     conn: Mutex<Connection>,
@@ -487,6 +538,92 @@ impl DirectoryStore {
             clearance: u.clearance,
             compartments: u.compartments,
         }))
+    }
+}
+
+impl IdentityDirectory for DirectoryStore {
+    fn create_user(
+        &self,
+        external_id: Option<String>,
+        user_name: String,
+        display_name: Option<String>,
+        active: bool,
+        clearance: i64,
+        compartments: Vec<String>,
+    ) -> Result<DirectoryUser, StorageError> {
+        DirectoryStore::create_user(
+            self,
+            external_id,
+            user_name,
+            display_name,
+            active,
+            clearance,
+            compartments,
+        )
+    }
+    fn get_user(&self, id: &str) -> Result<DirectoryUser, StorageError> {
+        DirectoryStore::get_user(self, id)
+    }
+    fn list_users(
+        &self,
+        filter_username: Option<&str>,
+    ) -> Result<Vec<DirectoryUser>, StorageError> {
+        DirectoryStore::list_users(self, filter_username)
+    }
+    fn update_user(&self, user: &DirectoryUser) -> Result<DirectoryUser, StorageError> {
+        DirectoryStore::update_user(self, user)
+    }
+    fn delete_user(&self, id: &str) -> Result<DirectoryUser, StorageError> {
+        DirectoryStore::delete_user(self, id)
+    }
+    fn create_group(
+        &self,
+        external_id: Option<String>,
+        display_name: String,
+        member_ids: Vec<String>,
+    ) -> Result<DirectoryGroup, StorageError> {
+        DirectoryStore::create_group(self, external_id, display_name, member_ids)
+    }
+    fn get_group(&self, id: &str) -> Result<DirectoryGroup, StorageError> {
+        DirectoryStore::get_group(self, id)
+    }
+    fn list_groups(
+        &self,
+        filter_display_name: Option<&str>,
+    ) -> Result<Vec<DirectoryGroup>, StorageError> {
+        DirectoryStore::list_groups(self, filter_display_name)
+    }
+    fn replace_group(
+        &self,
+        id: &str,
+        external_id: Option<String>,
+        display_name: String,
+        member_ids: Vec<String>,
+    ) -> Result<DirectoryGroup, StorageError> {
+        DirectoryStore::replace_group(self, id, external_id, display_name, member_ids)
+    }
+    fn add_group_members(
+        &self,
+        group_id: &str,
+        user_ids: &[String],
+    ) -> Result<DirectoryGroup, StorageError> {
+        DirectoryStore::add_group_members(self, group_id, user_ids)
+    }
+    fn remove_group_members(
+        &self,
+        group_id: &str,
+        user_ids: &[String],
+    ) -> Result<DirectoryGroup, StorageError> {
+        DirectoryStore::remove_group_members(self, group_id, user_ids)
+    }
+    fn delete_group(&self, id: &str) -> Result<(), StorageError> {
+        DirectoryStore::delete_group(self, id)
+    }
+    fn resolve_effective_identity(
+        &self,
+        user_name: &str,
+    ) -> Result<Option<EffectiveDirectoryUser>, StorageError> {
+        DirectoryStore::resolve_effective_identity(self, user_name)
     }
 }
 

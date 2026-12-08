@@ -4,8 +4,10 @@ pub mod metadata;
 pub mod s3;
 
 pub use cache::CachedChunkStore;
-pub use directory::{DirectoryGroup, DirectoryStore, DirectoryUser, EffectiveDirectoryUser};
-pub use metadata::{ShareInfo, SqliteMetadataStore, normalize_path};
+pub use directory::{
+    DirectoryGroup, DirectoryStore, DirectoryUser, EffectiveDirectoryUser, IdentityDirectory,
+};
+pub use metadata::{MetadataStore, ShareInfo, SqliteMetadataStore, normalize_path};
 pub use s3::{S3ChunkStore, S3Config};
 
 use async_trait::async_trait;

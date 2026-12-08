@@ -9,12 +9,13 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bastion_auth::{IdpConfig, IdpKind, OidcVerifier, SessionManager};
 use bastion_client_core::{
     BastionClient, ClientError, exchange_oidc_token, exchange_oidc_token_with_csr,
-    export_audit_via_admin, list_sessions_via_admin, oidc_login::PkceLoopbackFlow,
-    reload_policy_via_admin, revoke_via_admin, rotate_kek_via_admin, run_gc_via_admin,
-    verify_audit_via_admin,
+    exchange_oidc_token_with_provider, export_audit_via_admin, list_sessions_via_admin,
+    oidc_login::PkceLoopbackFlow, reload_policy_via_admin, revoke_via_admin, rotate_kek_via_admin,
+    run_gc_via_admin, verify_audit_via_admin,
 };
 use bastion_crypto::{
     EnvelopeCipher, KeyEncryptionKey,
+    key_provider::AttestedHardwareKeyProvider,
     keystore::{MasterKey, SealedKeyStore},
     pki::{CertificateAuthority, ExternalSignerCa, InternalCa},
 };
@@ -97,8 +98,8 @@ fn build_persisted_state(root: &Path, jwks: JwkSet) -> Arc<ServerState> {
     let sessions = SessionManager::new();
     let disk_chunks = LocalDiskChunkStore::new(root.join("chunks")).unwrap();
     let chunks = Arc::new(CachedChunkStore::new(disk_chunks, 64));
-    let metadata = SqliteMetadataStore::open(root.join("meta.sqlite")).unwrap();
-    let directory = DirectoryStore::open(root.join("directory.sqlite")).unwrap();
+    let metadata = Arc::new(SqliteMetadataStore::open(root.join("meta.sqlite")).unwrap());
+    let directory = Arc::new(DirectoryStore::open(root.join("directory.sqlite")).unwrap());
     let audit = AuditLog::open(root.join("audit.sqlite")).unwrap();
 
     let state = Arc::new(ServerState::new(
@@ -180,6 +181,7 @@ async fn e2e_oidc_mtls_quic_crud_policy_revocation_and_audit() {
             device_id: "tpm-workstation-01".into(),
             device_hardware_backed: true,
             csr_pem: None,
+            hardware_attestation: None,
         },
     )
     .await
@@ -245,6 +247,7 @@ async fn e2e_oidc_mtls_quic_crud_policy_revocation_and_audit() {
             device_id: "unmanaged-laptop".into(),
             device_hardware_backed: false,
             csr_pem: None,
+            hardware_attestation: None,
         },
     )
     .await
@@ -370,6 +373,7 @@ async fn e2e_kek_rotation_policy_hot_reload_and_server_restart() {
                 device_id: "tpm-01".into(),
                 device_hardware_backed: true,
                 csr_pem: None,
+                hardware_attestation: None,
             },
         )
         .await
@@ -457,6 +461,7 @@ async fn e2e_kek_rotation_policy_hot_reload_and_server_restart() {
             device_id: "tpm-01".into(),
             device_hardware_backed: true,
             csr_pem: None,
+            hardware_attestation: None,
         },
     )
     .await
@@ -666,6 +671,7 @@ async fn e2e_scim_live_provisioning_group_removal_and_deactivation() {
             device_id: "tpm-01".into(),
             device_hardware_backed: true,
             csr_pem: None,
+            hardware_attestation: None,
         },
     )
     .await
@@ -778,6 +784,7 @@ async fn e2e_scim_live_provisioning_group_removal_and_deactivation() {
             device_id: "tpm-01".into(),
             device_hardware_backed: true,
             csr_pem: None,
+            hardware_attestation: None,
         },
     )
     .await;
@@ -943,8 +950,8 @@ async fn e2e_external_signer_ca_bridge() {
                 LocalDiskChunkStore::new(dir.path().join("chunks")).unwrap(),
                 32,
             )),
-            SqliteMetadataStore::open(dir.path().join("meta.sqlite")).unwrap(),
-            DirectoryStore::open(dir.path().join("directory.sqlite")).unwrap(),
+            Arc::new(SqliteMetadataStore::open(dir.path().join("meta.sqlite")).unwrap()),
+            Arc::new(DirectoryStore::open(dir.path().join("directory.sqlite")).unwrap()),
             AuditLog::open(dir.path().join("audit.sqlite")).unwrap(),
             keystore,
             Some(ADMIN_TOKEN.into()),
@@ -1061,8 +1068,8 @@ async fn e2e_byo_pki_smartcard_mtls_with_scim() {
                 LocalDiskChunkStore::new(dir.path().join("chunks")).unwrap(),
                 32,
             )),
-            SqliteMetadataStore::open(dir.path().join("meta.sqlite")).unwrap(),
-            DirectoryStore::open(dir.path().join("directory.sqlite")).unwrap(),
+            Arc::new(SqliteMetadataStore::open(dir.path().join("meta.sqlite")).unwrap()),
+            Arc::new(DirectoryStore::open(dir.path().join("directory.sqlite")).unwrap()),
             AuditLog::open(dir.path().join("audit.sqlite")).unwrap(),
             keystore,
             Some(ADMIN_TOKEN.into()),
@@ -1521,6 +1528,186 @@ async fn e2e_prometheus_metrics_and_siem_jsonl_export() {
     assert_eq!(third["event"]["allowed"], false);
 
     client.close();
+    qt.abort();
+    ht.abort();
+}
+
+#[tokio::test]
+async fn e2e_hardware_attestation_prevents_spoofing() {
+    let dir = tempdir().unwrap();
+    let (idp_kp, jwks) = generate_test_oidc_keypair();
+
+    // Create a trusted Enterprise TPM/YubiKey Attestation CA and a Rogue Attestation CA
+    let trusted_att_ca = InternalCa::generate("Enterprise TPM Attestation CA").unwrap();
+    let rogue_att_ca = InternalCa::generate("Rogue Attestation CA").unwrap();
+
+    // Build ServerState with `require_verified_attestation = true`
+    let pki_dir = dir.path().join("pki");
+    let mk = MasterKey::load_or_generate_file(&pki_dir.join("master.key")).unwrap();
+    let keystore = SealedKeyStore::open(pki_dir.join("keystore.sealed"), mk).unwrap();
+    let ca: Arc<dyn CertificateAuthority> =
+        Arc::new(InternalCa::load_or_generate(&pki_dir, "BastionFS Attest CA").unwrap());
+
+    let idp_cfg = IdpConfig {
+        name: "authentik-internal".into(),
+        kind: IdpKind::Authentik,
+        issuer: "https://auth.internal.example/application/o/bastionfs/".into(),
+        audience: "bastionfs".into(),
+        groups_claim: "groups".into(),
+        static_jwks_path: None,
+        entra_group_overage_enabled: false,
+        entra_cae_enabled: false,
+    };
+    let oidc = OidcVerifier::new(vec![idp_cfg], true).unwrap();
+    oidc.set_static_jwks("authentik-internal", jwks);
+
+    let state = Arc::new(
+        ServerState::new(
+            ca,
+            oidc,
+            SessionManager::new(),
+            PolicyEngine::from_cedar_src(POLICIES_CEDAR).unwrap(),
+            None,
+            Arc::new(CachedChunkStore::new(
+                LocalDiskChunkStore::new(dir.path().join("chunks")).unwrap(),
+                32,
+            )),
+            Arc::new(SqliteMetadataStore::open(dir.path().join("meta.sqlite")).unwrap()),
+            Arc::new(DirectoryStore::open(dir.path().join("directory.sqlite")).unwrap()),
+            AuditLog::open(dir.path().join("audit.sqlite")).unwrap(),
+            keystore,
+            Some(ADMIN_TOKEN.into()),
+            Some(SCIM_TOKEN.into()),
+            3600,
+        )
+        .with_hardware_attestation(true, vec![trusted_att_ca.ca_cert_pem().to_string()]),
+    );
+    state
+        .register_share("defense-nord", Classification::Secret, "nord-radar")
+        .unwrap();
+
+    let (quic_addr, auth_url, qt, ht) = spawn_server(state).await;
+
+    let alice_jwt = sign_test_id_token(
+        &idp_kp,
+        &serde_json::json!({
+            "iss": "https://auth.internal.example/application/o/bastionfs/",
+            "aud": "bastionfs",
+            "sub": "alice-sub-123",
+            "preferred_username": "alice@defense.no",
+            "groups": ["project-nord"],
+            "clearance": 3,
+            "compartments": ["nord-radar"],
+            "exp": chrono::Utc::now().timestamp() + 600,
+            "nbf": chrono::Utc::now().timestamp() - 10
+        }),
+    );
+
+    // 1. Spoofing attempt: client claims `device_hardware_backed = true` WITHOUT cryptographic attestation.
+    // Server MUST downgrade session to `device_hardware_backed = false`, so Cedar DENIES access to defense-nord!
+    let (spoof_resp, spoof_key) = exchange_oidc_token_with_csr(
+        &auth_url,
+        None,
+        "authentik-internal".into(),
+        alice_jwt.clone(),
+        "spoofed-laptop".into(),
+        true,
+    )
+    .await
+    .unwrap();
+    let spoof_client = BastionClient::connect(
+        quic_addr,
+        "localhost",
+        &spoof_resp.ca_cert_pem,
+        &spoof_resp.client_cert_pem,
+        &spoof_key,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        spoof_client
+            .write("defense-nord", "/spoof.txt", 0, b"nope".to_vec())
+            .await
+            .unwrap_err(),
+        ClientError::Proto(ProtoError::AccessDenied(_))
+    ));
+
+    // 2. Rogue Attestation CA attempt: ALSO downgraded and DENIED by Cedar!
+    let rogue_dev = rogue_att_ca
+        .issue_external_user_cert("rogue-tpm@evil.example", 30)
+        .unwrap();
+    let rogue_provider = AttestedHardwareKeyProvider::new(rogue_dev.cert_pem, rogue_dev.key_pem);
+    let (rogue_resp, rogue_key) = exchange_oidc_token_with_provider(
+        &auth_url,
+        None,
+        &rogue_provider,
+        "authentik-internal".into(),
+        alice_jwt.clone(),
+        "rogue-tpm".into(),
+    )
+    .await
+    .unwrap();
+    let rogue_client = BastionClient::connect(
+        quic_addr,
+        "localhost",
+        &rogue_resp.ca_cert_pem,
+        &rogue_resp.client_cert_pem,
+        &rogue_key,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        rogue_client
+            .write("defense-nord", "/rogue.txt", 0, b"nope".to_vec())
+            .await
+            .unwrap_err(),
+        ClientError::Proto(ProtoError::AccessDenied(_))
+    ));
+
+    // 3. Legitimate hardware-attested device (signed by trusted Enterprise TPM Attestation CA) -> ALLOWED!
+    let trusted_dev = trusted_att_ca
+        .issue_external_user_cert("tpm-workstation-01@defense.no", 365)
+        .unwrap();
+    let hw_provider = AttestedHardwareKeyProvider::new(trusted_dev.cert_pem, trusted_dev.key_pem);
+    let (hw_resp, hw_key) = exchange_oidc_token_with_provider(
+        &auth_url,
+        None,
+        &hw_provider,
+        "authentik-internal".into(),
+        alice_jwt,
+        "tpm-workstation-01".into(),
+    )
+    .await
+    .unwrap();
+    let hw_client = BastionClient::connect(
+        quic_addr,
+        "localhost",
+        &hw_resp.ca_cert_pem,
+        &hw_resp.client_cert_pem,
+        &hw_key,
+    )
+    .await
+    .unwrap();
+    hw_client
+        .write(
+            "defense-nord",
+            "/attested.txt",
+            0,
+            b"tpm-verified-ok".to_vec(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        hw_client
+            .read("defense-nord", "/attested.txt", 0, 0)
+            .await
+            .unwrap(),
+        b"tpm-verified-ok"
+    );
+
+    spoof_client.close();
+    rogue_client.close();
+    hw_client.close();
     qt.abort();
     ht.abort();
 }
