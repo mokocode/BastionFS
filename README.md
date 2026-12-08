@@ -64,6 +64,7 @@ bastion mount defense-nord /mnt/defense-nord
 
 ## Documentation & Configuration
 
+- **Installation Guide (Linux, macOS, Windows & Docker):** [`docs/INSTALL.md`](docs/INSTALL.md)
 - Architecture & security specification: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
 - Example server configuration: [`config/server.example.toml`](config/server.example.toml)
 - Example Cedar RBAC + ABAC/MAC policies: [`config/policies.cedar`](config/policies.cedar)
