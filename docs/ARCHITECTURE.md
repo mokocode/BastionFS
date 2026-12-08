@@ -1,4 +1,4 @@
-# BastionFS — Architecture and Security Specification (v1.0.0)
+# BastionFS — Architecture and Security Specification (v1.1.0)
 
 **Goal:** Replace SMB + Kerberos with a modern, Zero Trust network filesystem written in **Rust**, designed for high-security enterprises and defense environments — supporting both connected corporate networks (**Microsoft Entra ID / Authentik**) and fully isolated/air-gapped zones (**on-prem Authentik + internal PKI**).
 
@@ -12,7 +12,7 @@
   2. `ExternalSignerCa` bridge to external PKI services (HashiCorp Vault PKI / `step-ca` / EJBCA / HSM).
   3. BYO-PKI / corporate smartcard mTLS verified against trusted customer CAs + live SCIM `DirectoryStore`.
 - **Storage, Versioning & Key Management:** Encrypted content-addressed chunk store (`LocalDiskChunkStore` or AWS SigV4 `S3ChunkStore` for S3/MinIO/Ceph + `CachedChunkStore` for ciphertext) + Server-side Envelope Encryption (unique AES-256-GCM DEK per chunk wrapped with a versioned share KEK) + persistent `SealedKeyStore` with zero-downtime online KEK rotation. Immutable file versioning (`file_versions`) for instant ransomware recovery + safe `POST /v1/admin/gc` that preserves all referenced versions.
-- **Metadata:** SQLite WAL `SqliteMetadataStore` with strict path normalization and directory traversal protection.
+- **Metadata & HA State:** Pluggable `MetadataStore`, `IdentityDirectory`, and `SessionStore` traits with both **SQLite WAL** (single-node / air-gapped) and **PostgreSQL 16** (`PostgresMetadataStore`, `PostgresIdentityDirectory`, `PostgresSessionStore` via `BASTION_POSTGRES_URL`) for multi-node HA clusters with cross-node instant session revocation.
 - **Access Control & Provisioning:** Cedar (RBAC + ABAC/MAC, default-deny) with live hot-reload (`/v1/admin/reload-policy`) + **SCIM 2.0** (`/scim/v2/Users`, `/scim/v2/Groups`, protected by a dedicated `scim_token`) backed by SQLite `DirectoryStore` so group, clearance, and offboarding changes from Entra ID / Authentik take effect immediately on open QUIC connections without re-login.
 - **Auditing & Observability:** Tamper-evident SHA-256 hash-chained `AuditLog` verifiable locally or remotely, cursor-based SIEM NDJSON/JSONL export (`GET /v1/admin/audit/export`), and Bearer-protected Prometheus `/metrics`.
 - **Administration:** Declarative TOML config + Bearer-protected Admin API + CLI + embedded air-gapped Admin Web-UI (`GET /admin`).

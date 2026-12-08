@@ -95,7 +95,7 @@ fn build_persisted_state(root: &Path, jwks: JwkSet) -> Arc<ServerState> {
     oidc.set_static_jwks("authentik-internal", jwks);
 
     let policy = PolicyEngine::from_cedar_src(POLICIES_CEDAR).unwrap();
-    let sessions = SessionManager::new();
+    let sessions = Arc::new(SessionManager::new());
     let disk_chunks = LocalDiskChunkStore::new(root.join("chunks")).unwrap();
     let chunks = Arc::new(CachedChunkStore::new(disk_chunks, 64));
     let metadata = Arc::new(SqliteMetadataStore::open(root.join("meta.sqlite")).unwrap());
@@ -943,7 +943,7 @@ async fn e2e_external_signer_ca_bridge() {
         ServerState::new(
             ext_bridge,
             oidc,
-            SessionManager::new(),
+            Arc::new(SessionManager::new()),
             PolicyEngine::from_cedar_src(POLICIES_CEDAR).unwrap(),
             None,
             Arc::new(CachedChunkStore::new(
@@ -1061,7 +1061,7 @@ async fn e2e_byo_pki_smartcard_mtls_with_scim() {
         ServerState::new(
             server_ca,
             oidc,
-            SessionManager::new(),
+            Arc::new(SessionManager::new()),
             PolicyEngine::from_cedar_src(POLICIES_CEDAR).unwrap(),
             None,
             Arc::new(CachedChunkStore::new(
@@ -1565,7 +1565,7 @@ async fn e2e_hardware_attestation_prevents_spoofing() {
         ServerState::new(
             ca,
             oidc,
-            SessionManager::new(),
+            Arc::new(SessionManager::new()),
             PolicyEngine::from_cedar_src(POLICIES_CEDAR).unwrap(),
             None,
             Arc::new(CachedChunkStore::new(
@@ -1830,7 +1830,7 @@ async fn e2e_auth_rate_limiting() {
         ServerState::new(
             ca,
             oidc,
-            SessionManager::new(),
+            Arc::new(SessionManager::new()),
             PolicyEngine::from_cedar_src(POLICIES_CEDAR).unwrap(),
             None,
             Arc::new(CachedChunkStore::new(

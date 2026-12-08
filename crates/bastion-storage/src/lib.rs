@@ -1,6 +1,7 @@
 pub mod cache;
 pub mod directory;
 pub mod metadata;
+pub mod postgres;
 pub mod s3;
 
 pub use cache::CachedChunkStore;
@@ -8,6 +9,7 @@ pub use directory::{
     DirectoryGroup, DirectoryStore, DirectoryUser, EffectiveDirectoryUser, IdentityDirectory,
 };
 pub use metadata::{MetadataStore, ShareInfo, SqliteMetadataStore, normalize_path};
+pub use postgres::{PostgresIdentityDirectory, PostgresMetadataStore, PostgresSessionStore};
 pub use s3::{S3ChunkStore, S3Config};
 
 use async_trait::async_trait;
@@ -24,6 +26,8 @@ pub enum StorageError {
     Io(#[from] std::io::Error),
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
+    #[error("postgres error: {0}")]
+    Postgres(String),
     #[error("serialization error: {0}")]
     Serde(#[from] serde_json::Error),
     #[error("not found: {0}")]

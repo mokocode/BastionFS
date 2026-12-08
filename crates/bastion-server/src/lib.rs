@@ -11,7 +11,7 @@ use axum::{
     response::Html,
     routing::{get, post},
 };
-use bastion_auth::{ActiveSession, OidcVerifier, SessionManager};
+use bastion_auth::{ActiveSession, OidcVerifier, SessionStore};
 use bastion_crypto::{
     EnvelopeCipher,
     key_provider::verify_hardware_attestation,
@@ -58,7 +58,7 @@ pub struct ServerState {
     /// Trusted Hardware Attestation Root CAs (PEM) for TPM 2.0 / YubiKey / Secure Enclave verification.
     pub trusted_attestation_cas_pem: Vec<String>,
     pub oidc: OidcVerifier,
-    pub sessions: SessionManager,
+    pub sessions: Arc<dyn SessionStore>,
     pub policy: RwLock<PolicyEngine>,
     pub policy_src: RwLock<String>,
     pub policy_file: Option<PathBuf>,
@@ -79,7 +79,7 @@ impl ServerState {
     pub fn new(
         ca: Arc<dyn CertificateAuthority>,
         oidc: OidcVerifier,
-        sessions: SessionManager,
+        sessions: Arc<dyn SessionStore>,
         policy: PolicyEngine,
         policy_file: Option<PathBuf>,
         chunks: Arc<dyn ChunkStore>,

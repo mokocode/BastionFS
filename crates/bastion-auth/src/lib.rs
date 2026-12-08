@@ -59,6 +59,27 @@ impl ActiveSession {
     }
 }
 
+/// Pluggable session registry trait supporting in-memory single-node (`SessionManager`)
+/// and shared multi-node HA stores (`PostgresSessionStore`).
+pub trait SessionStore: Send + Sync {
+    #[allow(clippy::too_many_arguments)]
+    fn create_session(
+        &self,
+        subject: String,
+        idp_name: String,
+        groups: Vec<String>,
+        clearance: i64,
+        compartments: Vec<String>,
+        device_id: String,
+        device_hardware_backed: bool,
+        ttl_secs: i64,
+    ) -> ActiveSession;
+    fn validate(&self, session_id: Uuid) -> Option<ActiveSession>;
+    fn revoke_session(&self, session_id: Uuid) -> bool;
+    fn revoke_user(&self, subject: &str) -> usize;
+    fn list_active_sessions(&self) -> Vec<ActiveSession>;
+}
+
 /// In-memory session registry providing millisecond-level revocation for
 /// Admin CLI, OIDC Back-Channel Logout (Authentik), and Entra ID CAE.
 #[derive(Default)]
@@ -138,6 +159,48 @@ impl SessionManager {
         let now = Utc::now();
         let map = self.sessions.read().expect("session lock poisoned");
         map.values().filter(|s| s.is_valid(now)).cloned().collect()
+    }
+}
+
+impl SessionStore for SessionManager {
+    fn create_session(
+        &self,
+        subject: String,
+        idp_name: String,
+        groups: Vec<String>,
+        clearance: i64,
+        compartments: Vec<String>,
+        device_id: String,
+        device_hardware_backed: bool,
+        ttl_secs: i64,
+    ) -> ActiveSession {
+        SessionManager::create_session(
+            self,
+            subject,
+            idp_name,
+            groups,
+            clearance,
+            compartments,
+            device_id,
+            device_hardware_backed,
+            ttl_secs,
+        )
+    }
+
+    fn validate(&self, session_id: Uuid) -> Option<ActiveSession> {
+        SessionManager::validate(self, session_id)
+    }
+
+    fn revoke_session(&self, session_id: Uuid) -> bool {
+        SessionManager::revoke_session(self, session_id)
+    }
+
+    fn revoke_user(&self, subject: &str) -> usize {
+        SessionManager::revoke_user(self, subject)
+    }
+
+    fn list_active_sessions(&self) -> Vec<ActiveSession> {
+        SessionManager::list_active_sessions(self)
     }
 }
 

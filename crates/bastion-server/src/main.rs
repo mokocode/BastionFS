@@ -1,5 +1,5 @@
 use anyhow::Result;
-use bastion_auth::{IdpConfig, OidcVerifier, SessionManager};
+use bastion_auth::{IdpConfig, OidcVerifier, SessionManager, SessionStore};
 use bastion_crypto::{
     keystore::{MasterKey, SealedKeyStore},
     pki::{CertificateAuthority, ExternalSignerCa, InternalCa},
@@ -10,8 +10,9 @@ use bastion_server::{
     ServerState, bind_quic_endpoint, build_auth_router, https::serve_https, serve_quic,
 };
 use bastion_storage::{
-    AuditLog, CachedChunkStore, ChunkStore, DirectoryStore, LocalDiskChunkStore, S3ChunkStore,
-    S3Config, SqliteMetadataStore,
+    AuditLog, CachedChunkStore, ChunkStore, DirectoryStore, IdentityDirectory, LocalDiskChunkStore,
+    MetadataStore, PostgresIdentityDirectory, PostgresMetadataStore, PostgresSessionStore,
+    S3ChunkStore, S3Config, SqliteMetadataStore,
 };
 use serde::Deserialize;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -42,6 +43,9 @@ pub struct ServerSection {
     pub data_dir: PathBuf,
     pub metadata_db: PathBuf,
     pub directory_db: Option<PathBuf>,
+    /// Optional PostgreSQL connection URL for multi-node HA mode (also via `BASTION_POSTGRES_URL`).
+    /// When set, replaces local SQLite for metadata, SCIM directory, and shared session revocation.
+    pub postgres_url: Option<String>,
     pub audit_db: PathBuf,
     pub policy_file: PathBuf,
     /// Directory for persisted Internal CA (`ca.crt`, `ca.key`) and sealed keystore.
@@ -107,7 +111,7 @@ async fn main() -> Result<()> {
         .nth(1)
         .unwrap_or_else(|| "config/server.example.toml".to_string());
 
-    info!(%config_path, "Starting BastionFS Server (v1.0.0)");
+    info!(%config_path, "Starting BastionFS Server (v1.1.0)");
 
     let raw = std::fs::read_to_string(&config_path)?;
     let cfg: ServerConfigFile = toml::from_str(&raw)?;
@@ -149,7 +153,6 @@ async fn main() -> Result<()> {
     let policy_src = std::fs::read_to_string(&cfg.server.policy_file)?;
     let policy_engine = PolicyEngine::from_cedar_src(&policy_src)?;
     let oidc = OidcVerifier::new(cfg.idp.clone(), cfg.server.air_gapped)?;
-    let sessions = SessionManager::new();
     let chunks: Arc<dyn ChunkStore> = match cfg.s3.clone() {
         Some(s3_cfg) => {
             info!(endpoint = %s3_cfg.endpoint, bucket = %s3_cfg.bucket, "Using S3ChunkStore backend");
@@ -160,13 +163,34 @@ async fn main() -> Result<()> {
             Arc::new(CachedChunkStore::new(disk_chunks, 256))
         }
     };
-    let metadata = Arc::new(SqliteMetadataStore::open(&cfg.server.metadata_db)?);
-    let directory_path = cfg
-        .server
-        .directory_db
-        .clone()
-        .unwrap_or_else(|| cfg.server.data_dir.join("directory.sqlite"));
-    let directory = Arc::new(DirectoryStore::open(&directory_path)?);
+
+    let postgres_url = std::env::var("BASTION_POSTGRES_URL")
+        .ok()
+        .or(cfg.server.postgres_url.clone());
+
+    let (metadata, directory, sessions): (
+        Arc<dyn MetadataStore>,
+        Arc<dyn IdentityDirectory>,
+        Arc<dyn SessionStore>,
+    ) = if let Some(ref pg_url) = postgres_url {
+        info!("Enabling Multi-Node HA mode with PostgreSQL (metadata + SCIM directory + sessions)");
+        (
+            Arc::new(PostgresMetadataStore::connect(pg_url)?),
+            Arc::new(PostgresIdentityDirectory::connect(pg_url)?),
+            Arc::new(PostgresSessionStore::connect(pg_url)?),
+        )
+    } else {
+        let directory_path = cfg
+            .server
+            .directory_db
+            .clone()
+            .unwrap_or_else(|| cfg.server.data_dir.join("directory.sqlite"));
+        (
+            Arc::new(SqliteMetadataStore::open(&cfg.server.metadata_db)?),
+            Arc::new(DirectoryStore::open(&directory_path)?),
+            Arc::new(SessionManager::new()),
+        )
+    };
     let audit = AuditLog::open(&cfg.server.audit_db)?;
     let verified = audit.verify_chain()?;
 

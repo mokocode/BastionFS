@@ -8,6 +8,8 @@ auth_tls_enabled = true
 data_dir = "/var/lib/bastionfs/chunks"
 metadata_db = "/var/lib/bastionfs/metadata.sqlite"
 directory_db = "/var/lib/bastionfs/directory.sqlite"
+# Optional: Multi-node HA PostgreSQL URL (replaces local SQLite for metadata, SCIM directory, and shared sessions)
+# postgres_url = "postgres://bastion:password@bastion-pg:5432/bastionfs"  # or BASTION_POSTGRES_URL
 audit_db = "/var/lib/bastionfs/audit.sqlite"
 policy_file = "/etc/bastionfs/policies.cedar"
 pki_dir = "/var/lib/bastionfs/pki"
