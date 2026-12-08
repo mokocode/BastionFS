@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/bastionfs-logo.jpg" alt="BastionFS Logo" width="220" />
+  <img src="assets/bastionfs-github-header.png" alt="BastionFS — Zero Trust Network Filesystem in Rust" width="100%" />
 </p>
 
 # BastionFS
