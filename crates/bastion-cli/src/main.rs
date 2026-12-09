@@ -20,6 +20,36 @@ use std::io::Write;
 use std::path::PathBuf;
 use uuid::Uuid;
 
+fn notify_if_client_outdated(server_version: &str, recommended: Option<&str>, update_mode: &str) {
+    let current = env!("CARGO_PKG_VERSION");
+    let target = match recommended {
+        Some(rec) if semver_lt(server_version, rec) => rec,
+        _ => server_version,
+    };
+    if target.is_empty() || !semver_lt(current, target) {
+        return;
+    }
+
+    let hint = if update_mode.eq_ignore_ascii_case("builtin") {
+        "Run `bastion update` to upgrade."
+    } else {
+        "Update via your organization's MDM or package manager."
+    };
+    let msg = format!("Server is running v{target} (your client is v{current}). {hint}");
+    println!("Notice: {msg}");
+
+    #[cfg(target_os = "macos")]
+    {
+        let safe_msg = msg.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!(
+            "display notification \"{safe_msg}\" with title \"BastionFS Update Available\""
+        );
+        let _ = std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .spawn();
+    }
+}
+
 fn default_session_path() -> PathBuf {
     let base = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
@@ -391,19 +421,11 @@ async fn main() -> Result<()> {
                 resp.expires_at,
                 session_path.display()
             );
-            let current = env!("CARGO_PKG_VERSION");
-            if let Some(ref rec) = resp.recommended_client_version
-                && semver_lt(current, rec)
-            {
-                let hint = if resp.update_mode.eq_ignore_ascii_case("builtin") {
-                    "run `bastion update`"
-                } else {
-                    "update via your organization's MDM / package manager"
-                };
-                println!(
-                    "Notice: BastionFS client v{rec} is recommended by the server (you are on v{current}; {hint})."
-                );
-            }
+            notify_if_client_outdated(
+                &resp.server_version,
+                resp.recommended_client_version.as_deref(),
+                &resp.update_mode,
+            );
         }
         Commands::Whoami => {
             let client = connect_client(&cli, &session_path).await?;
@@ -567,6 +589,15 @@ async fn main() -> Result<()> {
 
             // Verify share access & Cedar policy before creating local mountpoint
             client.stat(share, "/").await?;
+
+            // Best-effort version check over existing QUIC/mTLS session (triggers macOS notification if outdated)
+            if let Ok(ver) = client.server_version().await {
+                notify_if_client_outdated(
+                    &ver.server_version,
+                    ver.recommended_client_version.as_deref(),
+                    &ver.update_mode,
+                );
+            }
 
             let (addr, server_handle) = bastion_client_core::webdav::start_localhost_webdav(
                 client.clone(),

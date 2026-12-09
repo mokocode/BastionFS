@@ -670,6 +670,25 @@ impl BastionClient {
         }
     }
 
+    /// Queries the server's version and update governance policy over the authenticated QUIC/mTLS session.
+    pub async fn server_version(&self) -> Result<ServerVersionStatus, ClientError> {
+        match self.request(FsRequest::ServerVersion).await? {
+            FsResponse::VersionInfo {
+                server_version,
+                min_client_version,
+                recommended_client_version,
+                update_mode,
+            } => Ok(ServerVersionStatus {
+                server_version,
+                min_client_version,
+                recommended_client_version,
+                update_mode,
+            }),
+            FsResponse::Error(e) => Err(ClientError::Proto(e)),
+            _ => Err(ClientError::Transport("unexpected response".into())),
+        }
+    }
+
     pub async fn list_shares(&self) -> Result<Vec<String>, ClientError> {
         match self.request(FsRequest::ListShares).await? {
             FsResponse::Shares(s) => Ok(s),
