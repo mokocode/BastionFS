@@ -607,16 +607,16 @@ async fn main() -> Result<()> {
                 )
                 .await?;
             let dav_url = format!("http://{addr}/");
+            let capability_url = format!("http://{addr}/{dav_token}/");
 
             #[cfg(target_os = "macos")]
             {
                 let mp = mountpoint.clone().unwrap_or_else(default_mp);
                 std::fs::create_dir_all(&mp)?;
-                let auth_dav_url = format!("http://bastion:{dav_token}@{addr}/");
                 let status = std::process::Command::new("mount_webdav")
                     .arg("-v")
                     .arg(share)
-                    .arg(&auth_dav_url)
+                    .arg(&capability_url)
                     .arg(&mp)
                     .status()?;
                 if !status.success() {
@@ -625,7 +625,7 @@ async fn main() -> Result<()> {
                     bail!("mount_webdav failed with status {status}");
                 }
                 println!(
-                    "Mounted share '{share}' at {} via localhost WebDAV ({dav_url}, per-mount Basic Auth enabled)",
+                    "Mounted share '{share}' at {} via localhost WebDAV ({dav_url}, per-mount capability token enabled)",
                     mp.display()
                 );
                 println!(
@@ -654,8 +654,8 @@ async fn main() -> Result<()> {
                 println!(
                     "BastionFS localhost WebDAV bridge for share '{share}' listening at {dav_url}"
                 );
-                println!("Mount in Windows Explorer or Command Prompt (per-mount Basic Auth):");
-                println!("  net use {target_drive} {dav_url} /user:bastion {dav_token}");
+                println!("Mount in Windows Explorer or Command Prompt (per-mount capability URL):");
+                println!("  net use {target_drive} {capability_url}");
                 println!("Press Ctrl+C to stop.");
                 let _ = tokio::signal::ctrl_c().await;
             }
@@ -667,7 +667,7 @@ async fn main() -> Result<()> {
                     "BastionFS localhost WebDAV bridge for share '{share}' listening at {dav_url}"
                 );
                 println!(
-                    "Connect with GNOME Files / Dolphin at dav://bastion:{dav_token}@{addr}/ or mount with davfs2."
+                    "Connect with GNOME Files / Dolphin at dav://{addr}/{dav_token}/ or mount with davfs2."
                 );
                 println!("Press Ctrl+C to stop.");
                 let _ = tokio::signal::ctrl_c().await;

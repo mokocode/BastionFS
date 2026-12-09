@@ -25,25 +25,60 @@ use uuid::Uuid;
 struct WebDavState {
     client: BastionClient,
     share: String,
-    /// Per-mount HTTP Basic Auth header (`Basic base64("bastion:<token>")`), generated at mount time
-    /// so untrusted local processes on loopback cannot probe or access the WebDAV bridge.
+    /// Per-mount CSPRNG capability token (64 hex chars / >244 bits entropy).
+    /// Mounted OS clients use `http://127.0.0.1:<port>/<token>/` (required by macOS `mount_webdav`
+    /// and Windows WebClient over HTTP loopback) OR HTTP Basic Auth (`bastion:<token>`).
+    mount_token: String,
     expected_auth_header: String,
     /// Ephemeral in-memory store for macOS Finder metadata dotfiles (`.DS_Store`, `._*`)
     /// so Finder stays happy without polluting classified remote shares with OS metadata.
     ephemeral_dotfiles: Arc<Mutex<HashMap<String, Vec<u8>>>>,
 }
 
-fn verify_loopback_basic_auth(expected: &str, headers: &HeaderMap) -> bool {
-    let Some(provided) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
-        return false;
-    };
-    let a = Sha256::digest(expected.as_bytes());
-    let b = Sha256::digest(provided.as_bytes());
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ha = Sha256::digest(a.as_bytes());
+    let hb = Sha256::digest(b.as_bytes());
     let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
+    for (x, y) in ha.iter().zip(hb.iter()) {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+/// Authorizes the local WebDAV request via either the per-mount capability path prefix (`/<token>/...`)
+/// or HTTP Basic Auth (`Authorization: Basic base64("bastion:<token>")`), returning `(stripped_uri_path, href_prefix)`.
+fn authorize_and_strip_prefix<'a>(
+    state: &WebDavState,
+    raw_uri_path: &'a str,
+    headers: &HeaderMap,
+) -> Option<(&'a str, String)> {
+    let without_leading = raw_uri_path.strip_prefix('/').unwrap_or(raw_uri_path);
+    let (first_seg, rest) = match without_leading.split_once('/') {
+        Some((seg, tail)) => (seg, tail),
+        None => (without_leading, ""),
+    };
+    if constant_time_eq(&state.mount_token, first_seg) {
+        return Some((rest, format!("/{}", state.mount_token)));
+    }
+    if let Some(provided) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok())
+        && constant_time_eq(&state.expected_auth_header, provided)
+    {
+        return Some((raw_uri_path, String::new()));
+    }
+    None
+}
+
+fn strip_token_prefix_from_dest<'a>(mount_token: &str, raw_path: &'a str) -> &'a str {
+    let without_leading = raw_path.strip_prefix('/').unwrap_or(raw_path);
+    let (first_seg, rest) = match without_leading.split_once('/') {
+        Some((seg, tail)) => (seg, tail),
+        None => (without_leading, ""),
+    };
+    if constant_time_eq(mount_token, first_seg) {
+        rest
+    } else {
+        raw_path
+    }
 }
 
 fn is_os_junk_path(path: &str) -> bool {
@@ -105,8 +140,8 @@ fn xml_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-fn format_attr_prop_xml(attr: &FileAttr) -> String {
-    let href = if attr.kind == EntryKind::Directory {
+fn format_attr_prop_xml(attr: &FileAttr, href_prefix: &str) -> String {
+    let rel_href = if attr.kind == EntryKind::Directory {
         if attr.path == "/" {
             "/".to_string()
         } else {
@@ -115,6 +150,7 @@ fn format_attr_prop_xml(attr: &FileAttr) -> String {
     } else {
         percent_encode_path(&attr.path)
     };
+    let href = format!("{href_prefix}{rel_href}");
     let last_mod = attr.modified_at.format("%a, %d %b %Y %H:%M:%S GMT");
     let created = attr.modified_at.format("%Y-%m-%dT%H:%M:%SZ");
     let etag = format!("\"v{}-{}\"", attr.version, attr.size);
@@ -180,17 +216,20 @@ fn empty_response(status: StatusCode) -> Response<Body> {
 }
 
 async fn webdav_handler(State(state): State<WebDavState>, req: Request<Body>) -> Response<Body> {
-    if !verify_loopback_basic_auth(&state.expected_auth_header, req.headers()) {
+    let headers = req.headers().clone();
+    let uri_path = req.uri().path().to_string();
+    let Some((stripped_path, href_prefix)) =
+        authorize_and_strip_prefix(&state, &uri_path, &headers)
+    else {
         return Response::builder()
             .status(StatusCode::UNAUTHORIZED)
             .header("WWW-Authenticate", "Basic realm=\"BastionFS Local Mount\"")
             .body(Body::empty())
             .unwrap();
-    }
+    };
 
     let method = req.method().clone();
-    let headers = req.headers().clone();
-    let path = normalize_dav_path(req.uri().path());
+    let path = normalize_dav_path(stripped_path);
 
     match method.as_str() {
         "OPTIONS" => Response::builder()
@@ -230,7 +269,7 @@ async fn webdav_handler(State(state): State<WebDavState>, req: Request<Body>) ->
 
         "UNLOCK" => empty_response(StatusCode::NO_CONTENT),
 
-        "PROPFIND" => handle_propfind(&state, &path, &headers).await,
+        "PROPFIND" => handle_propfind(&state, &path, &href_prefix, &headers).await,
 
         "GET" | "HEAD" => {
             if is_os_junk_path(&path) {
@@ -349,7 +388,10 @@ async fn webdav_handler(State(state): State<WebDavState>, req: Request<Body>) ->
                 .or_else(|| dest_raw.strip_prefix("https://"))
                 .and_then(|rest| rest.find('/').map(|i| &rest[i..]))
                 .unwrap_or(dest_raw);
-            let dest = normalize_dav_path(dest_path_part);
+            let dest = normalize_dav_path(strip_token_prefix_from_dest(
+                &state.mount_token,
+                dest_path_part,
+            ));
             if is_os_junk_path(&path) || is_os_junk_path(&dest) {
                 return empty_response(StatusCode::CREATED);
             }
@@ -363,7 +405,12 @@ async fn webdav_handler(State(state): State<WebDavState>, req: Request<Body>) ->
     }
 }
 
-async fn handle_propfind(state: &WebDavState, path: &str, headers: &HeaderMap) -> Response<Body> {
+async fn handle_propfind(
+    state: &WebDavState,
+    path: &str,
+    href_prefix: &str,
+    headers: &HeaderMap,
+) -> Response<Body> {
     if is_os_junk_path(path) {
         let maybe_len = state
             .ephemeral_dotfiles
@@ -373,7 +420,7 @@ async fn handle_propfind(state: &WebDavState, path: &str, headers: &HeaderMap) -
             .map(|b| b.len());
         return match maybe_len {
             Some(len) => {
-                let href = percent_encode_path(path);
+                let href = format!("{href_prefix}{}", percent_encode_path(path));
                 let xml = format!(
                     "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
                      <D:multistatus xmlns:D=\"DAV:\">\
@@ -410,14 +457,14 @@ async fn handle_propfind(state: &WebDavState, path: &str, headers: &HeaderMap) -
         .unwrap_or("1");
 
     let mut responses = String::new();
-    responses.push_str(&format_attr_prop_xml(&attr));
+    responses.push_str(&format_attr_prop_xml(&attr, href_prefix));
 
     if attr.kind == EntryKind::Directory
         && depth != "0"
         && let Ok(entries) = state.client.readdir(&state.share, path).await
     {
         for entry in &entries {
-            responses.push_str(&format_attr_prop_xml(entry));
+            responses.push_str(&format_attr_prop_xml(entry, href_prefix));
         }
     }
 
@@ -454,6 +501,7 @@ pub async fn start_localhost_webdav(
     let state = WebDavState {
         client,
         share,
+        mount_token: token.clone(),
         expected_auth_header: format!("Basic {encoded}"),
         ephemeral_dotfiles: Arc::new(Mutex::new(HashMap::new())),
     };

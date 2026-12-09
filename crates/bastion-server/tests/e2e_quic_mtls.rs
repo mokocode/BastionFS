@@ -2058,7 +2058,7 @@ async fn e2e_localhost_webdav_bridge_crud() {
     .await
     .unwrap();
 
-    // Start localhost-only WebDAV bridge (enforces per-mount Basic Auth)
+    // Start localhost-only WebDAV bridge (enforces per-mount 244-bit capability token or Basic Auth)
     let (dav_addr, dav_token, dav_task) = bastion_client_core::webdav::start_localhost_webdav(
         client.clone(),
         "defense-nord".into(),
@@ -2066,24 +2066,35 @@ async fn e2e_localhost_webdav_bridge_crud() {
     )
     .await
     .unwrap();
-    let base = format!("http://{dav_addr}");
+    let root_base = format!("http://{dav_addr}");
+    let cap_base = format!("http://{dav_addr}/{dav_token}");
     let http = reqwest::Client::new();
 
-    // 0. Unauthenticated or wrong-token local probes MUST be rejected with 401 Unauthorized
+    // 0. Unauthenticated, wrong-capability-prefix, or wrong-Basic-Auth local probes MUST get 401
     let unauth = http
         .request(
             reqwest::Method::from_bytes(b"PROPFIND").unwrap(),
-            format!("{base}/"),
+            format!("{root_base}/"),
         )
         .send()
         .await
         .unwrap();
     assert_eq!(unauth.status(), 401);
 
+    let wrong_prefix = http
+        .request(
+            reqwest::Method::from_bytes(b"PROPFIND").unwrap(),
+            format!("{root_base}/wrong-capability-token/"),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_prefix.status(), 401);
+
     let wrong_auth = http
         .request(
             reqwest::Method::from_bytes(b"PROPFIND").unwrap(),
-            format!("{base}/"),
+            format!("{root_base}/"),
         )
         .basic_auth("bastion", Some("wrong-token"))
         .send()
@@ -2091,10 +2102,18 @@ async fn e2e_localhost_webdav_bridge_crud() {
         .unwrap();
     assert_eq!(wrong_auth.status(), 401);
 
-    // 1. OPTIONS reports DAV class 1 & 2 for macOS Finder read-write mount
-    let opt = http
-        .request(reqwest::Method::OPTIONS, format!("{base}/"))
+    // 0b. Basic Auth on root path `/` also works for curl / Basic-Auth clients
+    let opt_basic = http
+        .request(reqwest::Method::OPTIONS, format!("{root_base}/"))
         .basic_auth("bastion", Some(&dav_token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(opt_basic.status(), 200);
+
+    // 1. OPTIONS over capability URL (how macOS mount_webdav & Windows Explorer connect!)
+    let opt = http
+        .request(reqwest::Method::OPTIONS, format!("{cap_base}/"))
         .send()
         .await
         .unwrap();
@@ -2105,9 +2124,8 @@ async fn e2e_localhost_webdav_bridge_crud() {
     let mkcol = http
         .request(
             reqwest::Method::from_bytes(b"MKCOL").unwrap(),
-            format!("{base}/davdir"),
+            format!("{cap_base}/davdir"),
         )
-        .basic_auth("bastion", Some(&dav_token))
         .send()
         .await
         .unwrap();
@@ -2115,8 +2133,7 @@ async fn e2e_localhost_webdav_bridge_crud() {
 
     // 3. PUT uploads a file and GET reads it back
     let put = http
-        .put(format!("{base}/davdir/hello.txt"))
-        .basic_auth("bastion", Some(&dav_token))
+        .put(format!("{cap_base}/davdir/hello.txt"))
         .body("hello from finder webdav")
         .send()
         .await
@@ -2124,41 +2141,37 @@ async fn e2e_localhost_webdav_bridge_crud() {
     assert_eq!(put.status(), 201);
 
     let get = http
-        .get(format!("{base}/davdir/hello.txt"))
-        .basic_auth("bastion", Some(&dav_token))
+        .get(format!("{cap_base}/davdir/hello.txt"))
         .send()
         .await
         .unwrap();
     assert_eq!(get.status(), 200);
     assert_eq!(get.text().await.unwrap(), "hello from finder webdav");
 
-    // 4. PROPFIND returns 207 Multi-Status XML listing /davdir/hello.txt
+    // 4. PROPFIND returns 207 Multi-Status XML with capability-prefixed href
     let propfind = http
         .request(
             reqwest::Method::from_bytes(b"PROPFIND").unwrap(),
-            format!("{base}/davdir"),
+            format!("{cap_base}/davdir"),
         )
-        .basic_auth("bastion", Some(&dav_token))
         .header("Depth", "1")
         .send()
         .await
         .unwrap();
     assert_eq!(propfind.status(), 207);
     let xml = propfind.text().await.unwrap();
-    assert!(xml.contains("/davdir/hello.txt"));
+    assert!(xml.contains(&format!("/{dav_token}/davdir/hello.txt")));
 
     // 5. macOS junk dotfiles (.DS_Store) are kept ephemeral and NEVER pollute remote share
     let ds_put = http
-        .put(format!("{base}/.DS_Store"))
-        .basic_auth("bastion", Some(&dav_token))
+        .put(format!("{cap_base}/.DS_Store"))
         .body(vec![0u8, 1, 2, 3])
         .send()
         .await
         .unwrap();
     assert_eq!(ds_put.status(), 201);
     let ds_get = http
-        .get(format!("{base}/.DS_Store"))
-        .basic_auth("bastion", Some(&dav_token))
+        .get(format!("{cap_base}/.DS_Store"))
         .send()
         .await
         .unwrap();
@@ -2170,9 +2183,8 @@ async fn e2e_localhost_webdav_bridge_crud() {
     let lock = http
         .request(
             reqwest::Method::from_bytes(b"LOCK").unwrap(),
-            format!("{base}/davdir/hello.txt"),
+            format!("{cap_base}/davdir/hello.txt"),
         )
-        .basic_auth("bastion", Some(&dav_token))
         .send()
         .await
         .unwrap();
@@ -2183,9 +2195,8 @@ async fn e2e_localhost_webdav_bridge_crud() {
     let unlock = http
         .request(
             reqwest::Method::from_bytes(b"UNLOCK").unwrap(),
-            format!("{base}/davdir/hello.txt"),
+            format!("{cap_base}/davdir/hello.txt"),
         )
-        .basic_auth("bastion", Some(&dav_token))
         .send()
         .await
         .unwrap();
@@ -2193,8 +2204,7 @@ async fn e2e_localhost_webdav_bridge_crud() {
 
     // 7. DELETE enforces Cedar policy (Alice is not in security-admins -> 403 Forbidden!)
     let del = http
-        .delete(format!("{base}/davdir/hello.txt"))
-        .basic_auth("bastion", Some(&dav_token))
+        .delete(format!("{cap_base}/davdir/hello.txt"))
         .send()
         .await
         .unwrap();
