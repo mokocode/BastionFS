@@ -6,15 +6,17 @@
   <title>BastionFS — Zero Trust Admin Console</title>
   <style>
     :root {
-      --bg: #0b1120;
-      --panel: #111827;
-      --panel-2: #162033;
-      --border: #1f2937;
-      --text: #e5e7eb;
-      --muted: #9ca3af;
-      --accent: #38bdf8;
-      --ok: #10b981;
-      --warn: #f59e0b;
+      --bg: #0e1013;
+      --panel: #16191e;
+      --panel-2: #1e2229;
+      --border: #2a2f38;
+      --text: #f1f3f5;
+      --muted: #9aa2ae;
+      --accent: #e5a44c;
+      --accent-soft: rgba(229, 164, 76, 0.14);
+      --accent-border: rgba(229, 164, 76, 0.42);
+      --ok: #22c55e;
+      --warn: #e5a44c;
       --danger: #ef4444;
       --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
       --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -46,14 +48,23 @@
       font-size: 16px;
       letter-spacing: 0.3px;
     }
+    .brand-shield { flex-shrink: 0; filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.45)); }
+    .brand-wordmark {
+      color: #ffffff;
+      font-size: 18px;
+      font-weight: 800;
+      letter-spacing: -0.2px;
+    }
+    .brand-fs { color: var(--accent); }
     .brand-badge {
-      background: rgba(56, 189, 248, 0.15);
+      background: var(--accent-soft);
       color: var(--accent);
-      border: 1px solid rgba(56, 189, 248, 0.35);
+      border: 1px solid var(--accent-border);
       padding: 2px 8px;
       border-radius: 999px;
       font-size: 11px;
       font-weight: 600;
+      letter-spacing: 0.4px;
     }
     .auth-bar {
       display: flex;
@@ -82,8 +93,8 @@
     }
     button:hover { border-color: var(--accent); color: var(--accent); }
     button.primary {
-      background: rgba(56, 189, 248, 0.16);
-      border-color: rgba(56, 189, 248, 0.5);
+      background: var(--accent-soft);
+      border-color: var(--accent-border);
       color: var(--accent);
     }
     button.danger {
@@ -171,12 +182,12 @@
     .pill.ok { background: rgba(16,185,129,0.16); color: #6ee7b7; }
     .pill.warn { background: rgba(245,158,11,0.16); color: #fcd34d; }
     .pill.danger { background: rgba(239,68,68,0.16); color: #fca5a5; }
-    .pill.info { background: rgba(56,189,248,0.16); color: #7dd3fc; }
+    .pill.info { background: var(--accent-soft); color: var(--accent); }
     textarea {
       width: 100%;
       min-height: 280px;
       background: var(--bg);
-      color: #e2e8f0;
+      color: var(--text);
       border: 1px solid var(--border);
       border-radius: 8px;
       padding: 12px;
@@ -192,7 +203,12 @@
 <body>
   <header>
     <div class="brand">
-      <span>BastionFS</span>
+      <svg class="brand-shield" width="26" height="28" viewBox="0 0 26 28" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+        <path d="M13 1.5L24 6.2V14.2C24 20.5 19.2 24.9 13 26.8C6.8 24.9 2 20.5 2 14.2V6.2L13 1.5Z" fill="#23272f" stroke="#525a66" stroke-width="1.6"/>
+        <path d="M13 4.5L21 7.9V14C21 18.8 17.5 22.2 13 23.8C8.5 22.2 5 18.8 5 14V7.9L13 4.5Z" fill="#181b20" stroke="#3b424d" stroke-width="1"/>
+        <rect x="8.5" y="13" width="9" height="2.2" rx="1.1" fill="#e5a44c"/>
+      </svg>
+      <span class="brand-wordmark">Bastion<span class="brand-fs">FS</span></span>
       <span class="brand-badge">ZERO TRUST ADMIN</span>
     </div>
     <div class="auth-bar">
