@@ -98,6 +98,7 @@ fn format_attr_prop_xml(attr: &FileAttr) -> String {
         percent_encode_path(&attr.path)
     };
     let last_mod = attr.modified_at.format("%a, %d %b %Y %H:%M:%S GMT");
+    let created = attr.modified_at.format("%Y-%m-%dT%H:%M:%SZ");
     let etag = format!("\"v{}-{}\"", attr.version, attr.size);
     let res_type = if attr.kind == EntryKind::Directory {
         "<D:resourcetype><D:collection/></D:resourcetype>"
@@ -124,6 +125,7 @@ fn format_attr_prop_xml(attr: &FileAttr) -> String {
              <D:displayname>{}</D:displayname>\
              {res_type}\
              {len_tag}\
+             <D:creationdate>{created}</D:creationdate>\
              <D:getlastmodified>{last_mod}</D:getlastmodified>\
              <D:getetag>{etag}</D:getetag>\
            </D:prop>\
@@ -135,14 +137,20 @@ fn format_attr_prop_xml(attr: &FileAttr) -> String {
 }
 
 fn map_client_err(err: ClientError) -> StatusCode {
-    match err {
+    match &err {
         ClientError::Proto(ProtoError::NotFound(_)) => StatusCode::NOT_FOUND,
         ClientError::Proto(ProtoError::AccessDenied(_)) => StatusCode::FORBIDDEN,
-        ClientError::Proto(ProtoError::SessionInvalid(_)) => StatusCode::UNAUTHORIZED,
+        ClientError::Proto(ProtoError::SessionInvalid(_)) => {
+            eprintln!("[bastion-webdav] session invalid/expired: {err}");
+            StatusCode::UNAUTHORIZED
+        }
         ClientError::Proto(ProtoError::AlreadyExists(_)) => StatusCode::METHOD_NOT_ALLOWED,
         ClientError::Proto(ProtoError::QuotaExceeded(_)) => StatusCode::INSUFFICIENT_STORAGE,
         ClientError::Proto(ProtoError::InvalidPath(_)) => StatusCode::BAD_REQUEST,
-        _ => StatusCode::BAD_GATEWAY,
+        _ => {
+            eprintln!("[bastion-webdav] backend QUIC error: {err}");
+            StatusCode::BAD_GATEWAY
+        }
     }
 }
 

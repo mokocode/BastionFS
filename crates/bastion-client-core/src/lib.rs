@@ -380,11 +380,13 @@ pub async fn export_audit_via_admin(
         .map_err(|e| ClientError::AuthHttp(e.to_string()))
 }
 
-/// Authenticated QUIC/mTLS client for BastionFS.
+/// Authenticated QUIC/mTLS client for BastionFS with automatic keep-alive and reconnect.
 #[derive(Clone)]
 pub struct BastionClient {
     endpoint: Endpoint,
-    conn: Connection,
+    server_addr: SocketAddr,
+    server_name: String,
+    conn: Arc<tokio::sync::RwLock<Connection>>,
 }
 
 impl BastionClient {
@@ -421,7 +423,13 @@ impl BastionClient {
 
         let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls_cfg)
             .map_err(|e| ClientError::Tls(e.to_string()))?;
-        let client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
+        let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
+        let mut transport = quinn::TransportConfig::default();
+        transport.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
+        if let Ok(idle) = quinn::IdleTimeout::try_from(std::time::Duration::from_secs(120)) {
+            transport.max_idle_timeout(Some(idle));
+        }
+        client_cfg.transport_config(Arc::new(transport));
 
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
         let mut endpoint =
@@ -434,7 +442,12 @@ impl BastionClient {
             .await
             .map_err(|e| ClientError::Transport(e.to_string()))?;
 
-        Ok(Self { endpoint, conn })
+        Ok(Self {
+            endpoint,
+            server_addr,
+            server_name: server_name.to_string(),
+            conn: Arc::new(tokio::sync::RwLock::new(conn)),
+        })
     }
 
     pub async fn connect_from_session(session: &StoredSession) -> Result<Self, ClientError> {
@@ -452,12 +465,36 @@ impl BastionClient {
         .await
     }
 
-    pub async fn request(&self, req: FsRequest) -> Result<FsResponse, ClientError> {
-        let (mut send, mut recv) = self
-            .conn
-            .open_bi()
+    async fn open_bi_with_reconnect(
+        &self,
+    ) -> Result<(quinn::SendStream, quinn::RecvStream), ClientError> {
+        let current = self.conn.read().await.clone();
+        if let Ok(streams) = current.open_bi().await {
+            return Ok(streams);
+        }
+
+        // Connection was closed/timed out (e.g. OS sleep/wake or network switch); transparently reconnect.
+        let mut guard = self.conn.write().await;
+        if let Ok(streams) = guard.open_bi().await {
+            return Ok(streams);
+        }
+        let fresh = self
+            .endpoint
+            .connect(self.server_addr, &self.server_name)
+            .map_err(|e| ClientError::Transport(e.to_string()))?
             .await
             .map_err(|e| ClientError::Transport(e.to_string()))?;
+        *guard = fresh.clone();
+        drop(guard);
+
+        fresh
+            .open_bi()
+            .await
+            .map_err(|e| ClientError::Transport(e.to_string()))
+    }
+
+    pub async fn request(&self, req: FsRequest) -> Result<FsResponse, ClientError> {
+        let (mut send, mut recv) = self.open_bi_with_reconnect().await?;
 
         write_fs_request(&mut send, &req).await?;
         send.finish()
@@ -723,7 +760,9 @@ impl BastionClient {
     }
 
     pub fn close(&self) {
-        self.conn.close(0u32.into(), b"client closed");
+        if let Ok(c) = self.conn.try_read() {
+            c.close(0u32.into(), b"client closed");
+        }
         self.endpoint.close(0u32.into(), b"client closed");
     }
 }
