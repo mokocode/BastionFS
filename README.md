@@ -8,10 +8,17 @@
 
 <p align="center">
   <a href="#why-bastionfs">Why BastionFS</a> •
+  <a href="#see-it-in-action">Live Demo</a> •
   <a href="#try-it-in-60-seconds">Try in 60 Seconds</a> •
   <a href="#mount-natively-macos-windows-linux">Native Mounting</a> •
   <a href="docs/INSTALL.md">Install Guide</a> •
   <a href="docs/ARCHITECTURE.md">Architecture</a>
+</p>
+
+<p align="center">
+  <img src="assets/bastionfs-admin-ui.png" alt="BastionFS Embedded Zero Trust Admin Web-UI" width="94%" />
+  <br />
+  <sub><em>Embedded, zero-dependency Admin Web-UI (<code>GET /admin</code>) — live mTLS sessions, share KEK rotation, SCIM directory, Cedar policy editor, and hash-chained audit verification.</em></sub>
 </p>
 
 ---
@@ -28,6 +35,16 @@ Legacy file sharing (**SMB + Kerberos**) was designed for flat corporate LANs wi
 | **Air-Gap Support** | Heavy AD / KDC infrastructure | **Single binary** + static JWKS + offline Ed25519 updates |
 | **Ransomware Defense** | Relies on external snapshots | **Built-in immutable versions** + per-chunk AES-256-GCM envelope encryption |
 | **Client Mounting** | Kernel SMB drivers | **macOS Finder & Windows Explorer** (zero kernel extensions) + Linux FUSE3 |
+
+---
+
+## See It in Action
+
+Watch `./scripts/demo.sh` run end-to-end: **Zero Trust CSR login → encrypted QUIC/mTLS read → ransomware overwrite & instant `bastion restore` rollback → Cedar `forbid` denial → online KEK rotation & audit verification → instant SCIM offboarding on an open stream**:
+
+<p align="center">
+  <img src="assets/bastionfs-demo.gif" alt="BastionFS Live Terminal Demo — Ransomware Rollback, Cedar ABAC & Instant SCIM Offboarding" width="94%" />
+</p>
 
 ---
 
