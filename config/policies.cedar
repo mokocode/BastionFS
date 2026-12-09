@@ -31,6 +31,20 @@ when {
     context.device_hardware_backed == true
 };
 
+// Allow security-admins with matching clearance, compartment, and hardware key to delete in classified shares
+permit (
+    principal,
+    action == Bastion::Action::"delete",
+    resource
+)
+when {
+    resource.share == "defense-nord" &&
+    principal.groups.contains("security-admins") &&
+    principal.clearance >= resource.classification &&
+    principal.compartments.contains(resource.compartment) &&
+    context.device_hardware_backed == true
+};
+
 // Explicit deny: Deleting files in classified shares always requires the security-admins role
 forbid (
     principal,
