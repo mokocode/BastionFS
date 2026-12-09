@@ -182,6 +182,7 @@ async fn e2e_oidc_mtls_quic_crud_policy_revocation_and_audit() {
             device_hardware_backed: true,
             csr_pem: None,
             hardware_attestation: None,
+            client_version: None,
         },
     )
     .await
@@ -248,6 +249,7 @@ async fn e2e_oidc_mtls_quic_crud_policy_revocation_and_audit() {
             device_hardware_backed: false,
             csr_pem: None,
             hardware_attestation: None,
+            client_version: None,
         },
     )
     .await
@@ -374,6 +376,7 @@ async fn e2e_kek_rotation_policy_hot_reload_and_server_restart() {
                 device_hardware_backed: true,
                 csr_pem: None,
                 hardware_attestation: None,
+                client_version: None,
             },
         )
         .await
@@ -462,6 +465,7 @@ async fn e2e_kek_rotation_policy_hot_reload_and_server_restart() {
             device_hardware_backed: true,
             csr_pem: None,
             hardware_attestation: None,
+            client_version: None,
         },
     )
     .await
@@ -672,6 +676,7 @@ async fn e2e_scim_live_provisioning_group_removal_and_deactivation() {
             device_hardware_backed: true,
             csr_pem: None,
             hardware_attestation: None,
+            client_version: None,
         },
     )
     .await
@@ -785,6 +790,7 @@ async fn e2e_scim_live_provisioning_group_removal_and_deactivation() {
             device_hardware_backed: true,
             csr_pem: None,
             hardware_attestation: None,
+            client_version: None,
         },
     )
     .await;
@@ -2162,4 +2168,162 @@ async fn e2e_localhost_webdav_bridge_crud() {
     client.close();
     qt.abort();
     ht.abort();
+}
+
+#[tokio::test]
+async fn e2e_client_version_governance_mdm_and_builtin_signed_updates() {
+    use bastion_client_core::{
+        download_verified_release, fetch_release_manifest, fetch_server_version,
+    };
+    use bastion_crypto::release_sign::{generate_release_keypair, sign_release_artifact};
+    use bastion_proto::{ReleaseArtifact, ReleaseManifest};
+    use bastion_server::ClientUpdatesConfig;
+
+    let dir = tempdir().unwrap();
+    let (idp_kp, jwks) = generate_test_oidc_keypair();
+
+    // --- PART 1: MDM mode with min_client_version = "1.4.0" ---
+    let mut state_mdm = Arc::try_unwrap(build_persisted_state(
+        dir.path().join("mdm").as_path(),
+        jwks.clone(),
+    ))
+    .ok()
+    .unwrap();
+    state_mdm.client_updates = ClientUpdatesConfig {
+        mode: "mdm".into(),
+        recommended_client_version: Some("1.4.0".into()),
+        min_client_version: Some("1.4.0".into()),
+        release_dir: None,
+    };
+    let (quic_mdm, auth_mdm, qt1, ht1) = spawn_server(Arc::new(state_mdm)).await;
+    let _ = quic_mdm;
+
+    let status = fetch_server_version(&auth_mdm, None).await.unwrap();
+    assert_eq!(status.update_mode, "mdm");
+    assert_eq!(status.min_client_version.as_deref(), Some("1.4.0"));
+
+    // Built-in /v1/updates/manifest MUST return 404 in MDM mode!
+    assert!(fetch_release_manifest(&auth_mdm, None).await.is_err());
+
+    let alice_jwt = sign_test_id_token(
+        &idp_kp,
+        &serde_json::json!({
+            "iss": "https://auth.internal.example/application/o/bastionfs/",
+            "aud": "bastionfs",
+            "sub": "alice-ver",
+            "preferred_username": "alice@defense.no",
+            "groups": ["project-nord"],
+            "clearance": 3,
+            "compartments": ["nord-radar"],
+            "exp": chrono::Utc::now().timestamp() + 600,
+            "nbf": chrono::Utc::now().timestamp() - 10
+        }),
+    );
+
+    // Outdated client (v1.2.0) MUST be rejected with 426 Upgrade Required!
+    let outdated = exchange_oidc_token(
+        &auth_mdm,
+        &AuthExchangeRequest {
+            idp_name: "authentik-internal".into(),
+            id_token: alice_jwt.clone(),
+            device_id: "old-laptop".into(),
+            device_hardware_backed: true,
+            csr_pem: None,
+            hardware_attestation: None,
+            client_version: Some("1.2.0".into()),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(outdated.to_string().contains("426"));
+
+    // Compliant client (v1.4.0) MUST succeed!
+    let ok_resp = exchange_oidc_token(
+        &auth_mdm,
+        &AuthExchangeRequest {
+            idp_name: "authentik-internal".into(),
+            id_token: alice_jwt,
+            device_id: "new-laptop".into(),
+            device_hardware_backed: true,
+            csr_pem: None,
+            hardware_attestation: None,
+            client_version: Some("1.4.0".into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok_resp.update_mode, "mdm");
+    qt1.abort();
+    ht1.abort();
+
+    // --- PART 2: Built-in mode with offline Ed25519-signed release binary ---
+    let rel_dir = dir.path().join("releases");
+    std::fs::create_dir_all(&rel_dir).unwrap();
+    let release_kp = generate_release_keypair().unwrap();
+    let fake_bin = b"BASTION-SIGNED-BINARY-v1.4.0-DARWIN-AARCH64";
+    let (sha256_hex, sig_hex) = sign_release_artifact(
+        &release_kp.private_pkcs8_hex,
+        "1.4.0",
+        "darwin-aarch64",
+        fake_bin,
+    )
+    .unwrap();
+    std::fs::write(rel_dir.join("bastion-1.4.0-darwin-aarch64"), fake_bin).unwrap();
+
+    let mut artifacts = std::collections::BTreeMap::new();
+    artifacts.insert(
+        "darwin-aarch64".into(),
+        ReleaseArtifact {
+            filename: "bastion-1.4.0-darwin-aarch64".into(),
+            sha256_hex,
+            size: fake_bin.len() as u64,
+            signature_hex: sig_hex,
+        },
+    );
+    let manifest = ReleaseManifest {
+        version: "1.4.0".into(),
+        min_client_version: Some("1.4.0".into()),
+        artifacts,
+    };
+    std::fs::write(
+        rel_dir.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let mut state_builtin = Arc::try_unwrap(build_persisted_state(
+        dir.path().join("builtin").as_path(),
+        jwks,
+    ))
+    .ok()
+    .unwrap();
+    state_builtin.client_updates = ClientUpdatesConfig {
+        mode: "builtin".into(),
+        recommended_client_version: Some("1.4.0".into()),
+        min_client_version: None,
+        release_dir: Some(rel_dir.clone()),
+    };
+    let (_quic_b, auth_b, qt2, ht2) = spawn_server(Arc::new(state_builtin)).await;
+
+    // 1. Valid Ed25519-signed download succeeds
+    let (ver, downloaded) =
+        download_verified_release(&auth_b, None, "darwin-aarch64", &release_kp.public_key_hex)
+            .await
+            .unwrap();
+    assert_eq!(ver, "1.4.0");
+    assert_eq!(downloaded, fake_bin);
+
+    // 2. Simulate a compromised server tampering with the binary on disk -> client MUST reject it!
+    std::fs::write(
+        rel_dir.join("bastion-1.4.0-darwin-aarch64"),
+        b"MALICIOUS-BACKDOORED-BINARY",
+    )
+    .unwrap();
+    let tampered =
+        download_verified_release(&auth_b, None, "darwin-aarch64", &release_kp.public_key_hex)
+            .await;
+    assert!(tampered.is_err());
+
+    qt2.abort();
+    ht2.abort();
 }

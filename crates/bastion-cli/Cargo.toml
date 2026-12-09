@@ -15,9 +15,11 @@ fuse = ["bastion-client-core/fuse"]
 anyhow.workspace = true
 bastion-auth = { path = "../bastion-auth" }
 bastion-client-core = { path = "../bastion-client-core" }
+bastion-crypto = { path = "../bastion-crypto" }
 bastion-proto = { path = "../bastion-proto" }
 bastion-storage = { path = "../bastion-storage" }
 clap.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

@@ -26,6 +26,8 @@
   - Tamper-evident SHA-256 hash-chained SQLite WAL `AuditLog`, verifiable locally or remotely, with cursor-based **SIEM NDJSON/JSONL export** (`GET /v1/admin/audit/export`).
   - **Prometheus `/metrics`** exposition endpoint (Bearer-protected).
   - Embedded, zero-dependency, air-gap-ready **Admin Web-UI** (`GET /admin`) over native HTTPS.
+- **Zero Trust Fleet Updates (MDM or Built-In Ed25519-Signed):**
+  - Operators choose `client_updates.mode = "mdm"` (Intune/Jamf/apt with `recommended_client_version` & hard `min_client_version` enforcement) or `mode = "builtin"` (server hosts offline Ed25519-signed binaries via `bastion admin keygen-release` / `sign-release` and clients update via `bastion update --pubkey <HEX>` — even a compromised server cannot forge updates).
 
 ## Quickstart
 

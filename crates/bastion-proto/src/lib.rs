@@ -134,6 +134,7 @@ pub enum FsRequest {
         classification: Classification,
         compartment: String,
     },
+    ServerVersion,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -154,6 +155,12 @@ pub enum FsResponse {
     Written {
         bytes: u64,
         new_version: u64,
+    },
+    VersionInfo {
+        server_version: String,
+        min_client_version: Option<String>,
+        recommended_client_version: Option<String>,
+        update_mode: String,
     },
     Ok,
     Error(ProtoError),
@@ -187,6 +194,9 @@ pub struct AuthExchangeRequest {
     /// Optional cryptographic hardware attestation proving the CSR came from a trusted hardware device.
     #[serde(default)]
     pub hardware_attestation: Option<HardwareAttestation>,
+    /// Optional client semver string (e.g. "1.4.0") reported during login for fleet version governance.
+    #[serde(default)]
+    pub client_version: Option<String>,
 }
 
 /// Response from `POST /v1/auth/exchange`.
@@ -200,6 +210,49 @@ pub struct AuthExchangeResponse {
     #[serde(default)]
     pub client_key_pem: Option<String>,
     pub ca_cert_pem: String,
+    #[serde(default)]
+    pub server_version: String,
+    #[serde(default)]
+    pub recommended_client_version: Option<String>,
+    #[serde(default)]
+    pub min_client_version: Option<String>,
+    #[serde(default)]
+    pub update_mode: String,
+}
+
+/// Signed client release artifact metadata hosted by `bastion-server` in `builtin` update mode.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReleaseArtifact {
+    pub filename: String,
+    pub sha256_hex: String,
+    pub size: u64,
+    /// Hex-encoded Ed25519 signature created offline over `bastionfs-release-v1\n<version>\n<target>\n<sha256_hex>`.
+    pub signature_hex: String,
+}
+
+/// Signed release manifest served at `GET /v1/updates/manifest` when `client_updates.mode = "builtin"`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReleaseManifest {
+    pub version: String,
+    #[serde(default)]
+    pub min_client_version: Option<String>,
+    /// Target triple (`darwin-aarch64`, `darwin-x86_64`, `linux-x86_64`, `linux-aarch64`, `windows-x86_64`) -> artifact.
+    pub artifacts: std::collections::BTreeMap<String, ReleaseArtifact>,
+}
+
+/// Compares two semantic version strings (`major.minor.patch`, ignoring optional leading `v`).
+/// Returns `true` if `current < required`.
+pub fn semver_lt(current: &str, required: &str) -> bool {
+    let parse = |s: &str| -> (u64, u64, u64) {
+        let clean = s.trim().trim_start_matches('v');
+        let core = clean.split('-').next().unwrap_or(clean);
+        let mut parts = core.split('.');
+        let maj = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+        let min = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+        let pat = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+        (maj, min, pat)
+    };
+    parse(current) < parse(required)
 }
 
 /// Payload sent by `ExternalSignerCa` to an organization's external PKI signing bridge
@@ -277,6 +330,8 @@ pub enum ProtoError {
     InvalidPath(String),
     #[error("share quota exceeded: {0}")]
     QuotaExceeded(String),
+    #[error("client version outdated: {0}")]
+    ClientOutdated(String),
     #[error("frame error: {0}")]
     Frame(String),
     #[error("internal error: {0}")]

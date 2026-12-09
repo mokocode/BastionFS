@@ -6,7 +6,7 @@ pub mod scim;
 use anyhow::{Result, anyhow};
 use axum::{
     Json, Router,
-    extract::{Query, State},
+    extract::{Path as AxumPath, Query, State},
     http::{HeaderMap, StatusCode, header::AUTHORIZATION},
     response::Html,
     routing::{get, post},
@@ -24,9 +24,9 @@ use bastion_crypto::{
 use bastion_policy::{EvalContext, PolicyEngine, PrincipalAttrs, ResourceAttrs};
 use bastion_proto::{
     ALPN_BASTIONFS_V1, AuditVerifyResponse, AuthExchangeRequest, AuthExchangeResponse, ChunkRef,
-    Classification, FsRequest, FsResponse, GcReport, ProtoError, ReloadPolicyRequest,
-    RevokeRequest, RevokeResponse, RotateKekRequest, RotateKekResponse, read_fs_request,
-    write_fs_response,
+    Classification, FsRequest, FsResponse, GcReport, ProtoError, ReleaseManifest,
+    ReloadPolicyRequest, RevokeRequest, RevokeResponse, RotateKekRequest, RotateKekResponse,
+    read_fs_request, semver_lt, write_fs_response,
 };
 use bastion_storage::{
     AuditEvent, AuditLog, ChunkStore, IdentityDirectory, MetadataStore, StorageError,
@@ -36,8 +36,9 @@ use metrics::ServerMetrics;
 use quinn::Endpoint;
 use ratelimit::RateLimiter;
 use rustls::{RootCertStore, pki_types::CertificateDer, server::WebPkiClientVerifier};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -47,6 +48,41 @@ use uuid::Uuid;
 
 /// Maximum plaintext size per encrypted content-addressed chunk (1 MiB).
 pub const CHUNK_SIZE: usize = 1024 * 1024;
+
+/// Server-side client version governance & update delivery configuration.
+///
+/// Operators choose between:
+/// - `mode = "mdm"` (default): server enforces `min_client_version` and warns via `recommended_client_version`,
+///   while IT distributes client binaries via Intune / Jamf / apt / Winget. `/v1/updates/*` stays disabled (404).
+/// - `mode = "builtin"`: server additionally serves offline Ed25519-signed client binaries from `release_dir`
+///   over `/v1/updates/manifest` and `/v1/updates/download/{filename}`. Clients verify the offline Ed25519
+///   signature before installing, so even a compromised server cannot forge updates.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ClientUpdatesConfig {
+    #[serde(default = "default_update_mode")]
+    pub mode: String,
+    #[serde(default)]
+    pub recommended_client_version: Option<String>,
+    #[serde(default)]
+    pub min_client_version: Option<String>,
+    #[serde(default)]
+    pub release_dir: Option<PathBuf>,
+}
+
+fn default_update_mode() -> String {
+    "mdm".to_string()
+}
+
+impl Default for ClientUpdatesConfig {
+    fn default() -> Self {
+        Self {
+            mode: default_update_mode(),
+            recommended_client_version: None,
+            min_client_version: None,
+            release_dir: None,
+        }
+    }
+}
 
 pub struct ServerState {
     pub ca: Arc<dyn CertificateAuthority>,
@@ -73,6 +109,8 @@ pub struct ServerState {
     pub cert_ttl_secs: i64,
     pub metrics: ServerMetrics,
     pub auth_rate_limiter: RateLimiter,
+    pub client_updates: ClientUpdatesConfig,
+    pub session_client_versions: RwLock<HashMap<Uuid, String>>,
 }
 
 impl ServerState {
@@ -118,7 +156,14 @@ impl ServerState {
             cert_ttl_secs,
             metrics: ServerMetrics::default(),
             auth_rate_limiter: RateLimiter::new(120, 60),
+            client_updates: ClientUpdatesConfig::default(),
+            session_client_versions: RwLock::new(HashMap::new()),
         }
+    }
+
+    pub fn with_client_updates(mut self, cfg: ClientUpdatesConfig) -> Self {
+        self.client_updates = cfg;
+        self
     }
 
     pub fn with_trusted_client_cas(mut self, cas_pem: Vec<String>, hardware_backed: bool) -> Self {
@@ -837,6 +882,12 @@ impl ServerState {
                     Err(e) => FsResponse::Error(Self::map_storage_err(e)),
                 }
             }
+            FsRequest::ServerVersion => FsResponse::VersionInfo {
+                server_version: env!("CARGO_PKG_VERSION").to_string(),
+                min_client_version: self.client_updates.min_client_version.clone(),
+                recommended_client_version: self.client_updates.recommended_client_version.clone(),
+                update_mode: self.client_updates.mode.clone(),
+            },
         }
     }
 }
@@ -961,6 +1012,12 @@ pub fn build_auth_router(state: Arc<ServerState>) -> Router {
         .route("/admin", get(admin_ui_handler))
         .route("/metrics", get(prometheus_metrics_handler))
         .route("/v1/health", get(health_handler))
+        .route("/v1/version", get(version_handler))
+        .route("/v1/updates/manifest", get(updates_manifest_handler))
+        .route(
+            "/v1/updates/download/{filename}",
+            get(updates_download_handler),
+        )
         .route("/v1/auth/exchange", post(auth_exchange_handler))
         .route("/v1/auth/backchannel-logout", post(revoke_handler))
         .route("/v1/admin/overview", get(admin_overview_handler))
@@ -993,6 +1050,76 @@ async fn health_handler() -> &'static str {
     "ok"
 }
 
+#[derive(Serialize)]
+struct VersionStatusResponse {
+    server_version: String,
+    min_client_version: Option<String>,
+    recommended_client_version: Option<String>,
+    update_mode: String,
+}
+
+async fn version_handler(State(state): State<Arc<ServerState>>) -> Json<VersionStatusResponse> {
+    Json(VersionStatusResponse {
+        server_version: env!("CARGO_PKG_VERSION").to_string(),
+        min_client_version: state.client_updates.min_client_version.clone(),
+        recommended_client_version: state.client_updates.recommended_client_version.clone(),
+        update_mode: state.client_updates.mode.clone(),
+    })
+}
+
+async fn updates_manifest_handler(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<ReleaseManifest>, (StatusCode, String)> {
+    if !state.client_updates.mode.eq_ignore_ascii_case("builtin") {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "built-in client updates are disabled on this server (update mode is 'mdm')".into(),
+        ));
+    }
+    let dir = state.client_updates.release_dir.as_ref().ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            "release_dir is not configured".into(),
+        )
+    })?;
+    let raw = std::fs::read_to_string(dir.join("manifest.json"))
+        .map_err(|e| (StatusCode::NOT_FOUND, format!("manifest not found: {e}")))?;
+    let manifest: ReleaseManifest = serde_json::from_str(&raw).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("invalid manifest.json: {e}"),
+        )
+    })?;
+    Ok(Json(manifest))
+}
+
+async fn updates_download_handler(
+    State(state): State<Arc<ServerState>>,
+    AxumPath(filename): AxumPath<String>,
+) -> Result<Vec<u8>, (StatusCode, String)> {
+    if !state.client_updates.mode.eq_ignore_ascii_case("builtin") {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "built-in client updates are disabled on this server (update mode is 'mdm')".into(),
+        ));
+    }
+    if filename.is_empty()
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains("..")
+    {
+        return Err((StatusCode::BAD_REQUEST, "invalid artifact filename".into()));
+    }
+    let dir = state.client_updates.release_dir.as_ref().ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            "release_dir is not configured".into(),
+        )
+    })?;
+    std::fs::read(dir.join(&filename))
+        .map_err(|e| (StatusCode::NOT_FOUND, format!("artifact not found: {e}")))
+}
+
 async fn auth_exchange_handler(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<AuthExchangeRequest>,
@@ -1002,6 +1129,20 @@ async fn auth_exchange_handler(
             StatusCode::TOO_MANY_REQUESTS,
             "rate limit exceeded on /v1/auth/exchange".into(),
         ));
+    }
+
+    // Enforce optional minimum client version policy (critical security update governance).
+    if let Some(ref min_ver) = state.client_updates.min_client_version {
+        let reported = req.client_version.as_deref().unwrap_or("0.0.0");
+        if semver_lt(reported, min_ver) {
+            return Err((
+                StatusCode::UPGRADE_REQUIRED,
+                format!(
+                    "client version '{reported}' is below minimum required '{min_ver}' (update_mode={})",
+                    state.client_updates.mode
+                ),
+            ));
+        }
     }
     let identity = match state
         .oidc
@@ -1091,6 +1232,14 @@ async fn auth_exchange_handler(
         (cert_pair.cert_pem, Some(cert_pair.key_pem))
     };
 
+    if let Some(ref ver) = req.client_version {
+        state
+            .session_client_versions
+            .write()
+            .expect("client version lock")
+            .insert(session.session_id, ver.clone());
+    }
+
     state
         .metrics
         .auth_exchange_ok
@@ -1103,6 +1252,10 @@ async fn auth_exchange_handler(
         client_cert_pem,
         client_key_pem,
         ca_cert_pem: state.ca.ca_cert_pem().to_string(),
+        server_version: env!("CARGO_PKG_VERSION").to_string(),
+        recommended_client_version: state.client_updates.recommended_client_version.clone(),
+        min_client_version: state.client_updates.min_client_version.clone(),
+        update_mode: state.client_updates.mode.clone(),
     }))
 }
 

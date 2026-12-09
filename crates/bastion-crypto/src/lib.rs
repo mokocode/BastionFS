@@ -1,6 +1,7 @@
 pub mod key_provider;
 pub mod keystore;
 pub mod pki;
+pub mod release_sign;
 
 use aes_gcm::{
     Aes256Gcm, Nonce,

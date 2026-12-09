@@ -6,7 +6,9 @@ use bastion_crypto::{
 };
 use bastion_policy::PolicyEngine;
 use bastion_proto::Classification;
-use bastion_server::{ServerState, build_auth_router, https::serve_https, serve_quic};
+use bastion_server::{
+    ClientUpdatesConfig, ServerState, build_auth_router, https::serve_https, serve_quic,
+};
 use bastion_storage::{
     AuditLog, CachedChunkStore, ChunkStore, DirectoryStore, IdentityDirectory, LocalDiskChunkStore,
     MetadataStore, PostgresIdentityDirectory, PostgresMetadataStore, PostgresSessionStore,
@@ -24,6 +26,9 @@ pub struct ServerConfigFile {
     pub session: SessionSection,
     #[serde(default)]
     pub pki: PkiSection,
+    /// Optional client version governance & update delivery mode (`mdm` vs `builtin`).
+    #[serde(default)]
+    pub client_updates: ClientUpdatesConfig,
     /// Optional S3/MinIO object store backend for encrypted chunks (replaces local disk chunk dir).
     pub s3: Option<S3Config>,
     #[serde(default)]
@@ -119,7 +124,7 @@ async fn main() -> Result<()> {
         .nth(1)
         .unwrap_or_else(|| "config/server.example.toml".to_string());
 
-    info!(%config_path, "Starting BastionFS Server (v1.1.0)");
+    info!(%config_path, version = env!("CARGO_PKG_VERSION"), "Starting BastionFS Server");
 
     let raw = std::fs::read_to_string(&config_path)?;
     let cfg: ServerConfigFile = toml::from_str(&raw)?;
@@ -231,7 +236,8 @@ async fn main() -> Result<()> {
             cfg.session.cert_ttl_secs,
         )
         .with_trusted_client_cas(extra_cas_pem, cfg.pki.external_mtls_hardware_backed)
-        .with_hardware_attestation(cfg.pki.require_verified_attestation, attestation_cas_pem),
+        .with_hardware_attestation(cfg.pki.require_verified_attestation, attestation_cas_pem)
+        .with_client_updates(cfg.client_updates),
     );
 
     if cfg.share.is_empty() {

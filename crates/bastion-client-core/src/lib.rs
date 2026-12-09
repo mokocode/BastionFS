@@ -8,12 +8,13 @@ use bastion_auth::ActiveSession;
 use bastion_crypto::{
     key_provider::ClientKeyProvider,
     pki::{generate_client_csr, parse_certs_pem, parse_private_key_pem},
+    release_sign::verify_release_artifact,
 };
 use bastion_proto::{
     ALPN_BASTIONFS_V1, AuditVerifyResponse, AuthExchangeRequest, AuthExchangeResponse,
     Classification, FileAttr, FileVersion, FsRequest, FsResponse, GcReport, ProtoError,
-    ReloadPolicyRequest, RevokeRequest, RevokeResponse, RotateKekRequest, RotateKekResponse,
-    read_fs_response, write_fs_request,
+    ReleaseManifest, ReloadPolicyRequest, RevokeRequest, RevokeResponse, RotateKekRequest,
+    RotateKekResponse, read_fs_response, write_fs_request,
 };
 use chrono::{DateTime, Utc};
 use quinn::{Connection, Endpoint};
@@ -151,6 +152,7 @@ pub async fn exchange_oidc_token_with_csr(
             device_hardware_backed,
             csr_pem: Some(csr_pem),
             hardware_attestation: None,
+            client_version: Some(env!("CARGO_PKG_VERSION").to_string()),
         },
     )
     .await?;
@@ -180,10 +182,126 @@ pub async fn exchange_oidc_token_with_provider(
             device_hardware_backed: provider.is_hardware_backed(),
             csr_pem: Some(material.csr_pem),
             hardware_attestation: material.hardware_attestation,
+            client_version: Some(env!("CARGO_PKG_VERSION").to_string()),
         },
     )
     .await?;
     Ok((resp, material.private_key_pem))
+}
+
+/// Version & update governance status reported by `GET /v1/version`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerVersionStatus {
+    pub server_version: String,
+    pub min_client_version: Option<String>,
+    pub recommended_client_version: Option<String>,
+    pub update_mode: String,
+}
+
+/// Returns the canonical release target identifier for the current OS + CPU architecture.
+pub fn current_platform_target() -> String {
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        other => other,
+    };
+    format!("{os}-{}", std::env::consts::ARCH)
+}
+
+/// Fetches `GET /v1/version` from `bastion-server` (supports HTTPS pinned to `ca_cert_pem`).
+pub async fn fetch_server_version(
+    auth_http_url: &str,
+    ca_cert_pem: Option<&str>,
+) -> Result<ServerVersionStatus, ClientError> {
+    let url = format!("{}/v1/version", auth_http_url.trim_end_matches('/'));
+    let http = build_http_client(ca_cert_pem)?;
+    let resp = http
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| ClientError::AuthHttp(e.to_string()))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(ClientError::AuthHttp(format!("HTTP {status}: {body}")));
+    }
+    resp.json::<ServerVersionStatus>()
+        .await
+        .map_err(|e| ClientError::AuthHttp(e.to_string()))
+}
+
+/// Fetches `GET /v1/updates/manifest` when the server has `client_updates.mode = "builtin"`.
+pub async fn fetch_release_manifest(
+    auth_http_url: &str,
+    ca_cert_pem: Option<&str>,
+) -> Result<ReleaseManifest, ClientError> {
+    let url = format!(
+        "{}/v1/updates/manifest",
+        auth_http_url.trim_end_matches('/')
+    );
+    let http = build_http_client(ca_cert_pem)?;
+    let resp = http
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| ClientError::AuthHttp(e.to_string()))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(ClientError::AuthHttp(format!("HTTP {status}: {body}")));
+    }
+    resp.json::<ReleaseManifest>()
+        .await
+        .map_err(|e| ClientError::AuthHttp(e.to_string()))
+}
+
+/// Downloads a release binary from `bastion-server` and verifies BOTH its SHA-256 digest
+/// AND its offline Ed25519 signature against `release_pubkey_hex` BEFORE returning bytes.
+pub async fn download_verified_release(
+    auth_http_url: &str,
+    ca_cert_pem: Option<&str>,
+    target: &str,
+    release_pubkey_hex: &str,
+) -> Result<(String, Vec<u8>), ClientError> {
+    let manifest = fetch_release_manifest(auth_http_url, ca_cert_pem).await?;
+    let artifact = manifest.artifacts.get(target).ok_or_else(|| {
+        ClientError::AuthHttp(format!(
+            "release manifest v{} has no artifact for target '{target}'",
+            manifest.version
+        ))
+    })?;
+    let url = format!(
+        "{}/v1/updates/download/{}",
+        auth_http_url.trim_end_matches('/'),
+        artifact.filename
+    );
+    let http = build_http_client(ca_cert_pem)?;
+    let resp = http
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| ClientError::AuthHttp(e.to_string()))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(ClientError::AuthHttp(format!("HTTP {status}: {body}")));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| ClientError::AuthHttp(e.to_string()))?
+        .to_vec();
+
+    verify_release_artifact(
+        release_pubkey_hex,
+        &manifest.version,
+        target,
+        &bytes,
+        &artifact.sha256_hex,
+        &artifact.signature_hex,
+    )
+    .map_err(|e| ClientError::Tls(format!("release signature verification failed: {e}")))?;
+
+    Ok((manifest.version, bytes))
 }
 
 /// Calls the server's Admin Revocation API to immediately revoke a session or user.

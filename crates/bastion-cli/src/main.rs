@@ -1,6 +1,7 @@
 use anyhow::{Result, bail};
 use bastion_client_core::{
-    BastionClient, StoredSession, exchange_oidc_token_with_csr, export_audit_via_admin,
+    BastionClient, StoredSession, current_platform_target, download_verified_release,
+    exchange_oidc_token_with_csr, export_audit_via_admin, fetch_server_version,
     list_sessions_via_admin,
     oidc_login::{PkceLoopbackFlow, discover_oidc_endpoints},
     reload_policy_via_admin, revoke_via_admin, rotate_kek_via_admin, run_gc_via_admin,
@@ -8,7 +9,11 @@ use bastion_client_core::{
 };
 #[cfg(all(target_os = "linux", feature = "fuse"))]
 use bastion_client_core::{MountBackend, QuicMountBackend};
-use bastion_proto::{Classification, EntryKind, FsResponse, RevokeRequest};
+use bastion_crypto::release_sign::{generate_release_keypair, sign_release_artifact};
+use bastion_proto::{
+    Classification, EntryKind, FsResponse, ReleaseArtifact, ReleaseManifest, RevokeRequest,
+    semver_lt,
+};
 use bastion_storage::AuditLog;
 use clap::{Parser, Subcommand};
 use std::io::Write;
@@ -164,6 +169,24 @@ enum Commands {
         #[arg(long)]
         no_open: bool,
     },
+    /// Check server version policy or install an Ed25519-signed client update (in `builtin` mode)
+    Update {
+        /// Server Auth HTTPS URL (defaults to `auth_http_url` from your saved session)
+        #[arg(long)]
+        auth_url: Option<String>,
+        /// Only check version status without downloading/installing
+        #[arg(long)]
+        check: bool,
+        /// Offline Ed25519 release public key (hex) used to verify downloaded binaries
+        #[arg(long, env = "BASTION_RELEASE_PUBKEY")]
+        pubkey: Option<String>,
+        /// Override target platform (e.g. darwin-aarch64, linux-x86_64, windows-x86_64)
+        #[arg(long)]
+        target: Option<String>,
+        /// Write verified binary to this path instead of replacing the running `bastion` executable
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
     /// Administrative commands
     Admin {
         #[command(subcommand)]
@@ -238,6 +261,33 @@ enum AdminCommands {
         since_id: i64,
         #[arg(long, default_value_t = 1000)]
         limit: usize,
+    },
+    /// Generate an offline Ed25519 release signing keypair (keep private key off the file server!)
+    KeygenRelease {
+        /// Output path for the hex-encoded PKCS#8 private signing key (chmod 0600 on Unix)
+        #[arg(long, default_value = "bastion-release.key")]
+        out_key: PathBuf,
+    },
+    /// Sign a compiled `bastion` client binary offline and update `manifest.json` for `builtin` mode
+    SignRelease {
+        /// Path to the offline Ed25519 private signing key created by `keygen-release`
+        #[arg(long)]
+        key_file: PathBuf,
+        /// Release semver (e.g. 1.4.0)
+        #[arg(long)]
+        version: String,
+        /// Target identifier (e.g. darwin-aarch64, linux-x86_64, windows-x86_64)
+        #[arg(long)]
+        target: String,
+        /// Path to the compiled `bastion` binary to sign
+        #[arg(long)]
+        binary: PathBuf,
+        /// Output release directory (contains `manifest.json` + copied binaries for server `release_dir`)
+        #[arg(long)]
+        out_dir: PathBuf,
+        /// Optional minimum client version to embed in manifest.json
+        #[arg(long)]
+        min_client_version: Option<String>,
     },
 }
 
@@ -341,6 +391,19 @@ async fn main() -> Result<()> {
                 resp.expires_at,
                 session_path.display()
             );
+            let current = env!("CARGO_PKG_VERSION");
+            if let Some(ref rec) = resp.recommended_client_version
+                && semver_lt(current, rec)
+            {
+                let hint = if resp.update_mode.eq_ignore_ascii_case("builtin") {
+                    "run `bastion update`"
+                } else {
+                    "update via your organization's MDM / package manager"
+                };
+                println!(
+                    "Notice: BastionFS client v{rec} is recommended by the server (you are on v{current}; {hint})."
+                );
+            }
         }
         Commands::Whoami => {
             let client = connect_client(&cli, &session_path).await?;
@@ -578,6 +641,79 @@ async fn main() -> Result<()> {
             server_handle.abort();
             client.close();
         }
+        Commands::Update {
+            auth_url,
+            check,
+            pubkey,
+            target,
+            output,
+        } => {
+            let loaded_session = StoredSession::load_from(&session_path).ok();
+            let resolved_url = auth_url
+                .clone()
+                .or_else(|| loaded_session.as_ref().map(|s| s.auth_http_url.clone()))
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "provide --auth-url <URL> or log in first so session.json exists"
+                    )
+                })?;
+            let ca_pem = match &cli.ca {
+                Some(p) => Some(std::fs::read_to_string(p)?),
+                None => loaded_session.as_ref().map(|s| s.ca_cert_pem.clone()),
+            };
+
+            let status = fetch_server_version(&resolved_url, ca_pem.as_deref()).await?;
+            let current = env!("CARGO_PKG_VERSION");
+            println!("Client version:      v{current}");
+            println!("Server version:      v{}", status.server_version);
+            println!("Update mode:         {}", status.update_mode);
+            if let Some(ref min_v) = status.min_client_version {
+                println!("Minimum required:    v{min_v}");
+            }
+            if let Some(ref rec_v) = status.recommended_client_version {
+                println!("Recommended version: v{rec_v}");
+            }
+
+            if *check {
+                return Ok(());
+            }
+
+            if !status.update_mode.eq_ignore_ascii_case("builtin") {
+                println!(
+                    "This server uses '{}' update mode. Install updates via your organization's MDM or package manager.",
+                    status.update_mode
+                );
+                return Ok(());
+            }
+
+            let pk = pubkey.as_deref().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "built-in update requires --pubkey <HEX> (or BASTION_RELEASE_PUBKEY) to verify the offline Ed25519 release signature"
+                )
+            })?;
+            let tgt = target.clone().unwrap_or_else(current_platform_target);
+            println!("Downloading & verifying signed release for target '{tgt}' ...");
+            let (new_ver, bytes) =
+                download_verified_release(&resolved_url, ca_pem.as_deref(), &tgt, pk).await?;
+            println!(
+                "Signature OK (Ed25519 + SHA-256 verified): BastionFS v{new_ver} ({} bytes)",
+                bytes.len()
+            );
+
+            let dest = match output {
+                Some(p) => p.clone(),
+                None => std::env::current_exe()?,
+            };
+            let tmp = dest.with_extension("update.tmp");
+            std::fs::write(&tmp, &bytes)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+            }
+            std::fs::rename(&tmp, &dest)?;
+            println!("Installed BastionFS v{new_ver} to {}", dest.display());
+        }
         Commands::Admin { action } => match action {
             AdminCommands::VerifyAudit {
                 db,
@@ -677,6 +813,86 @@ async fn main() -> Result<()> {
                     bail!("provide either --db <PATH> or --auth-url <URL> + --admin-token <TOKEN>");
                 };
                 print!("{ndjson}");
+            }
+            AdminCommands::KeygenRelease { out_key } => {
+                let kp = generate_release_keypair()?;
+                if let Some(parent) = out_key.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(out_key, &kp.private_pkcs8_hex)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(out_key, std::fs::Permissions::from_mode(0o600))?;
+                }
+                println!("Generated offline Ed25519 release signing keypair.");
+                println!(
+                    "Private key saved to: {} (KEEP OFFLINE!)",
+                    out_key.display()
+                );
+                println!("Public key (hex):     {}", kp.public_key_hex);
+                println!(
+                    "Set BASTION_RELEASE_PUBKEY={} on clients.",
+                    kp.public_key_hex
+                );
+            }
+            AdminCommands::SignRelease {
+                key_file,
+                version,
+                target,
+                binary,
+                out_dir,
+                min_client_version,
+            } => {
+                let priv_hex = std::fs::read_to_string(key_file)?;
+                let bytes = std::fs::read(binary)?;
+                let (sha256_hex, signature_hex) =
+                    sign_release_artifact(&priv_hex, version, target, &bytes)?;
+
+                std::fs::create_dir_all(out_dir)?;
+                let ext = if target.starts_with("windows") {
+                    ".exe"
+                } else {
+                    ""
+                };
+                let filename = format!("bastion-{version}-{target}{ext}");
+                std::fs::write(out_dir.join(&filename), &bytes)?;
+
+                let manifest_path = out_dir.join("manifest.json");
+                let mut manifest: ReleaseManifest = if manifest_path.exists() {
+                    let raw = std::fs::read_to_string(&manifest_path)?;
+                    let mut m: ReleaseManifest = serde_json::from_str(&raw)?;
+                    if m.version != *version {
+                        m.version = version.clone();
+                        m.artifacts.clear();
+                    }
+                    m
+                } else {
+                    ReleaseManifest {
+                        version: version.clone(),
+                        min_client_version: min_client_version.clone(),
+                        artifacts: std::collections::BTreeMap::new(),
+                    }
+                };
+                if min_client_version.is_some() {
+                    manifest.min_client_version = min_client_version.clone();
+                }
+                manifest.artifacts.insert(
+                    target.clone(),
+                    ReleaseArtifact {
+                        filename: filename.clone(),
+                        sha256_hex: sha256_hex.clone(),
+                        size: bytes.len() as u64,
+                        signature_hex,
+                    },
+                );
+                std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
+                println!(
+                    "Signed {filename} (sha256={sha256_hex}) and updated {}",
+                    manifest_path.display()
+                );
             }
         },
     }

@@ -72,3 +72,19 @@ groups_claim = "groups"
 entra_group_overage_enabled = true
 # Enforce Entra Continuous Access Evaluation (CAE)
 entra_cae_enabled = true
+
+# --- Client Version Governance & Fleet Updates (Zero Trust / Air-Gap Ready) ---
+[client_updates]
+# Choose update delivery mode:
+#   "mdm"     (default) — Server warns/enforces versions while IT deploys via Intune, Jamf, apt, or Homebrew.
+#                         `/v1/updates/*` endpoints remain disabled (404).
+#   "builtin"           — Server also serves offline Ed25519-signed client binaries from `release_dir`
+#                         over `/v1/updates/manifest` and `/v1/updates/download/{filename}`.
+#                         Clients verify the offline Ed25519 signature before installing.
+mode = "mdm"
+# Non-blocking notice printed to clients older than this version:
+# recommended_client_version = "1.4.0"
+# Hard enforcement (returns 426 Upgrade Required on login for older clients):
+# min_client_version = "1.4.0"
+# Required only when mode = "builtin" (populated via `bastion admin sign-release`):
+# release_dir = "/var/lib/bastionfs/releases"
