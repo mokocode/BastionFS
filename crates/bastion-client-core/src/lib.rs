@@ -569,6 +569,12 @@ impl BastionClient {
     }
 
     pub async fn connect_from_session(session: &StoredSession) -> Result<Self, ClientError> {
+        if session.expires_at <= Utc::now() {
+            return Err(ClientError::Tls(format!(
+                "session expired at {} — run `bastion login` to obtain a fresh mTLS certificate",
+                session.expires_at
+            )));
+        }
         let addr: SocketAddr = session
             .server_quic
             .parse()
