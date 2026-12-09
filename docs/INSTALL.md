@@ -154,8 +154,10 @@ bastion push ./local-dir defense-nord /remote-dir
 bastion pull defense-nord /remote-dir ./downloaded
 bastion versions defense-nord /remote-dir/spec.pdf
 bastion restore defense-nord /remote-dir/spec.pdf 1
+# Mount natively in macOS Finder (no macFUSE / kernel extensions required!)
+bastion mount defense-nord ~/mnt/defense-nord
 ```
-> **Note:** Native macOS Finder mounting (FSKit) is planned; use `ls`, `read`, `write`, `push`, and `pull` on macOS today.
+> **How macOS Finder mount works:** `bastion mount` starts a localhost-only (`127.0.0.1`) RFC 4918 WebDAV bridge backed by your authenticated QUIC + TLS 1.3 mTLS session, mounts it via macOS's built-in `mount_webdav`, and opens Finder automatically. Press `Ctrl+C` to unmount cleanly. All macOS junk files (`.DS_Store`, `._*`) are kept ephemeral in memory and never uploaded to classified shares.
 
 ---
 
@@ -188,12 +190,15 @@ bastion --session-file $SessionFile --ca C:\path\to\ca.crt login `
   --idp entra-corp `
   --issuer https://login.microsoftonline.com/<TENANT_ID>/v2.0
 
-# Browse and sync files over QUIC/mTLS
-bastion --session-file $SessionFile whoami
-bastion --session-file $SessionFile shares
-bastion --session-file $SessionFile ls defense-nord /
-bastion --session-file $SessionFile push .\local-folder defense-nord /remote-folder
-bastion --session-file $SessionFile pull defense-nord /remote-folder .\downloaded
+# Browse, sync, and mount files over QUIC/mTLS
+bastion whoami
+bastion shares
+bastion ls defense-nord /
+bastion push .\local-folder defense-nord /remote-folder
+bastion pull defense-nord /remote-folder .\downloaded
+
+# Mount in Windows Explorer via localhost WebDAV bridge
+bastion mount defense-nord Z:
 ```
 
 ---

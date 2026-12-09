@@ -2008,3 +2008,158 @@ async fn e2e_binary_framing_chunk_range_read_and_cow_write() {
     qt.abort();
     ht.abort();
 }
+
+#[tokio::test]
+async fn e2e_localhost_webdav_bridge_crud() {
+    let dir = tempdir().unwrap();
+    let (idp_kp, jwks) = generate_test_oidc_keypair();
+    let state = build_persisted_state(dir.path(), jwks);
+    let (quic_addr, auth_url, qt, ht) = spawn_server(state.clone()).await;
+
+    let alice_jwt = sign_test_id_token(
+        &idp_kp,
+        &serde_json::json!({
+            "iss": "https://auth.internal.example/application/o/bastionfs/",
+            "aud": "bastionfs",
+            "sub": "alice-webdav",
+            "preferred_username": "alice@defense.no",
+            "groups": ["project-nord"],
+            "clearance": 3,
+            "compartments": ["nord-radar"],
+            "exp": chrono::Utc::now().timestamp() + 600,
+            "nbf": chrono::Utc::now().timestamp() - 10
+        }),
+    );
+
+    let (auth, key_pem) = exchange_oidc_token_with_csr(
+        &auth_url,
+        None,
+        "authentik-internal".into(),
+        alice_jwt,
+        "macbook-finder".into(),
+        true,
+    )
+    .await
+    .unwrap();
+
+    let client = BastionClient::connect(
+        quic_addr,
+        "localhost",
+        &auth.ca_cert_pem,
+        &auth.client_cert_pem,
+        &key_pem,
+    )
+    .await
+    .unwrap();
+
+    // Start localhost-only WebDAV bridge
+    let (dav_addr, dav_task) = bastion_client_core::webdav::start_localhost_webdav(
+        client.clone(),
+        "defense-nord".into(),
+        0,
+    )
+    .await
+    .unwrap();
+    let base = format!("http://{dav_addr}");
+    let http = reqwest::Client::new();
+
+    // 1. OPTIONS reports DAV class 1 & 2 for macOS Finder read-write mount
+    let opt = http
+        .request(reqwest::Method::OPTIONS, format!("{base}/"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(opt.status(), 200);
+    assert_eq!(opt.headers().get("dav").unwrap(), "1, 2");
+
+    // 2. MKCOL creates a directory over QUIC/mTLS
+    let mkcol = http
+        .request(
+            reqwest::Method::from_bytes(b"MKCOL").unwrap(),
+            format!("{base}/davdir"),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mkcol.status(), 201);
+
+    // 3. PUT uploads a file and GET reads it back
+    let put = http
+        .put(format!("{base}/davdir/hello.txt"))
+        .body("hello from finder webdav")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put.status(), 201);
+
+    let get = http
+        .get(format!("{base}/davdir/hello.txt"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get.status(), 200);
+    assert_eq!(get.text().await.unwrap(), "hello from finder webdav");
+
+    // 4. PROPFIND returns 207 Multi-Status XML listing /davdir/hello.txt
+    let propfind = http
+        .request(
+            reqwest::Method::from_bytes(b"PROPFIND").unwrap(),
+            format!("{base}/davdir"),
+        )
+        .header("Depth", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(propfind.status(), 207);
+    let xml = propfind.text().await.unwrap();
+    assert!(xml.contains("/davdir/hello.txt"));
+
+    // 5. macOS junk dotfiles (.DS_Store) are kept ephemeral and NEVER pollute remote share
+    let ds_put = http
+        .put(format!("{base}/.DS_Store"))
+        .body(vec![0u8, 1, 2, 3])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ds_put.status(), 201);
+    let ds_get = http.get(format!("{base}/.DS_Store")).send().await.unwrap();
+    assert_eq!(ds_get.status(), 200);
+    let remote_root = state.metadata.readdir("defense-nord", "/").unwrap();
+    assert!(remote_root.iter().all(|e| !e.path.contains(".DS_Store")));
+
+    // 6. LOCK / UNLOCK succeeds for Finder read-write support
+    let lock = http
+        .request(
+            reqwest::Method::from_bytes(b"LOCK").unwrap(),
+            format!("{base}/davdir/hello.txt"),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lock.status(), 200);
+    let lock_xml = lock.text().await.unwrap();
+    assert!(lock_xml.contains("opaquelocktoken:"));
+
+    let unlock = http
+        .request(
+            reqwest::Method::from_bytes(b"UNLOCK").unwrap(),
+            format!("{base}/davdir/hello.txt"),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unlock.status(), 204);
+
+    // 7. DELETE enforces Cedar policy (Alice is not in security-admins -> 403 Forbidden!)
+    let del = http
+        .delete(format!("{base}/davdir/hello.txt"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del.status(), 403);
+
+    dav_task.abort();
+    client.close();
+    qt.abort();
+    ht.abort();
+}

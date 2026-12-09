@@ -1,6 +1,7 @@
 #[cfg(all(target_os = "linux", feature = "fuse"))]
 pub mod fuse_linux;
 pub mod oidc_login;
+pub mod webdav;
 
 use async_trait::async_trait;
 use bastion_auth::ActiveSession;

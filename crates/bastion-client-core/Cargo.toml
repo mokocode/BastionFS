@@ -9,6 +9,7 @@ fuse = ["dep:fuser"]
 
 [dependencies]
 async-trait.workspace = true
+axum.workspace = true
 bastion-auth = { path = "../bastion-auth" }
 bastion-crypto = { path = "../bastion-crypto" }
 bastion-proto = { path = "../bastion-proto" }

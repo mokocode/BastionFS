@@ -7,6 +7,10 @@ edition.workspace = true
 name = "bastion"
 path = "src/main.rs"
 
+[features]
+default = []
+fuse = ["bastion-client-core/fuse"]
+
 [dependencies]
 anyhow.workspace = true
 bastion-auth = { path = "../bastion-auth" }

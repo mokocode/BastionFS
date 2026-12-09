@@ -55,12 +55,21 @@ AUTHENTIK_SECRET_KEY=$(openssl rand -hex 32) \
 docker compose -f deploy/docker-compose.yml up -d
 ```
 
-### 5. Linux FUSE3 Mount
-On Linux hosts with `libfuse3-dev` installed:
-```bash
-cargo build --release -p bastion-cli --features bastion-client-core/fuse
-bastion mount defense-nord /mnt/defense-nord
-```
+### 5. Native OS Mounting (macOS Finder, Windows Explorer, Linux FUSE3)
+- **macOS Finder** (no macFUSE or kernel extensions required — runs a localhost-only `127.0.0.1` WebDAV bridge over QUIC/mTLS):
+  ```bash
+  bastion mount defense-nord ~/mnt/defense-nord
+  ```
+- **Windows Explorer** (localhost WebDAV bridge):
+  ```powershell
+  bastion mount defense-nord Z:
+  # Then in another terminal: net use Z: http://127.0.0.1:<PORT>/
+  ```
+- **Linux FUSE3** (with `libfuse3-dev` installed):
+  ```bash
+  cargo build --release -p bastion-cli --features fuse
+  bastion mount defense-nord /mnt/defense-nord
+  ```
 
 ## Documentation & Configuration
 

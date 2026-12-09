@@ -1,11 +1,13 @@
 use anyhow::{Result, bail};
 use bastion_client_core::{
-    BastionClient, MountBackend, QuicMountBackend, StoredSession, exchange_oidc_token_with_csr,
-    export_audit_via_admin, list_sessions_via_admin,
+    BastionClient, StoredSession, exchange_oidc_token_with_csr, export_audit_via_admin,
+    list_sessions_via_admin,
     oidc_login::{PkceLoopbackFlow, discover_oidc_endpoints},
     reload_policy_via_admin, revoke_via_admin, rotate_kek_via_admin, run_gc_via_admin,
     verify_audit_via_admin,
 };
+#[cfg(all(target_os = "linux", feature = "fuse"))]
+use bastion_client_core::{MountBackend, QuicMountBackend};
 use bastion_proto::{Classification, EntryKind, FsResponse, RevokeRequest};
 use bastion_storage::AuditLog;
 use clap::{Parser, Subcommand};
@@ -15,6 +17,7 @@ use uuid::Uuid;
 
 fn default_session_path() -> PathBuf {
     let base = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("."));
     base.join(".config").join("bastionfs").join("session.json")
@@ -145,8 +148,22 @@ enum Commands {
         remote_dir: String,
         local_dir: PathBuf,
     },
-    /// Mount a remote share locally (Linux FUSE3 with `--features fuse`)
-    Mount { share: String, mountpoint: PathBuf },
+    /// Mount a remote share locally (native Finder via localhost WebDAV on macOS, Explorer on Windows, FUSE3 on Linux)
+    Mount {
+        /// Remote share name (e.g. defense-nord)
+        share: String,
+        /// Local mountpoint directory (macOS/Linux, defaults to ~/mnt/<share>) or drive letter hint on Windows
+        mountpoint: Option<PathBuf>,
+        /// Localhost WebDAV port (0 = auto-select ephemeral port on 127.0.0.1)
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        /// Force localhost WebDAV bridge mode (useful on Linux without FUSE3)
+        #[arg(long)]
+        webdav: bool,
+        /// Do not automatically open Finder after mounting on macOS
+        #[arg(long)]
+        no_open: bool,
+    },
     /// Administrative commands
     Admin {
         #[command(subcommand)]
@@ -458,10 +475,108 @@ async fn main() -> Result<()> {
             println!("Pulled {count} file(s) into {}", local_dir.display());
             client.close();
         }
-        Commands::Mount { share, mountpoint } => {
+        Commands::Mount {
+            share,
+            mountpoint,
+            port,
+            webdav,
+            no_open,
+        } => {
             let client = connect_client(&cli, &session_path).await?;
-            let backend = QuicMountBackend::new(client);
-            backend.mount(share, mountpoint).await?;
+            let default_mp = || {
+                let home = std::env::var("HOME")
+                    .or_else(|_| std::env::var("USERPROFILE"))
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|_| PathBuf::from("."));
+                home.join("mnt").join(share)
+            };
+
+            #[cfg(all(target_os = "linux", feature = "fuse"))]
+            if !*webdav {
+                let mp = mountpoint.clone().unwrap_or_else(default_mp);
+                let backend = QuicMountBackend::new(client);
+                backend.mount(share, &mp).await?;
+                return Ok(());
+            }
+
+            // Suppress unused warnings on non-Linux or non-FUSE builds
+            let _ = (webdav, no_open, &default_mp);
+
+            // Verify share access & Cedar policy before creating local mountpoint
+            client.stat(share, "/").await?;
+
+            let (addr, server_handle) = bastion_client_core::webdav::start_localhost_webdav(
+                client.clone(),
+                share.clone(),
+                *port,
+            )
+            .await?;
+            let dav_url = format!("http://{addr}/");
+
+            #[cfg(target_os = "macos")]
+            {
+                let mp = mountpoint.clone().unwrap_or_else(default_mp);
+                std::fs::create_dir_all(&mp)?;
+                let status = std::process::Command::new("mount_webdav")
+                    .arg(&dav_url)
+                    .arg(&mp)
+                    .status()?;
+                if !status.success() {
+                    server_handle.abort();
+                    client.close();
+                    bail!("mount_webdav failed with status {status}");
+                }
+                println!(
+                    "Mounted share '{share}' at {} via localhost WebDAV ({dav_url})",
+                    mp.display()
+                );
+                println!(
+                    "Transport: QUIC + TLS 1.3 mTLS (zero data leaves localhost unencrypted)."
+                );
+                println!("Press Ctrl+C to unmount cleanly.");
+
+                if !*no_open {
+                    let _ = std::process::Command::new("open").arg(&mp).status();
+                }
+
+                let _ = tokio::signal::ctrl_c().await;
+                println!("\nUnmounting {} ...", mp.display());
+                let umount = std::process::Command::new("umount").arg(&mp).status();
+                if !matches!(umount, Ok(s) if s.success()) {
+                    let _ = std::process::Command::new("diskutil")
+                        .args(["unmount"])
+                        .arg(&mp)
+                        .status();
+                }
+            }
+
+            #[cfg(target_os = "windows")]
+            {
+                let target_drive = mountpoint.as_ref().and_then(|p| p.to_str()).unwrap_or("*");
+                println!(
+                    "BastionFS localhost WebDAV bridge for share '{share}' listening at {dav_url}"
+                );
+                println!("Mount in Windows Explorer or Command Prompt:");
+                println!("  net use {target_drive} {dav_url}");
+                println!("Press Ctrl+C to stop.");
+                let _ = tokio::signal::ctrl_c().await;
+            }
+
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            {
+                let _ = mountpoint;
+                println!(
+                    "BastionFS localhost WebDAV bridge for share '{share}' listening at {dav_url}"
+                );
+                println!(
+                    "Connect with GNOME Files / Dolphin at dav://{addr}/ or mount with davfs2."
+                );
+                println!("Press Ctrl+C to stop.");
+                let _ = tokio::signal::ctrl_c().await;
+            }
+
+            server_handle.abort();
+            client.close();
         }
         Commands::Admin { action } => match action {
             AdminCommands::VerifyAudit {
