@@ -9,10 +9,12 @@ use axum::{
     Router,
     body::Body,
     extract::State,
-    http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode},
+    http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header::AUTHORIZATION},
     routing::any,
 };
+use base64::Engine as _;
 use bastion_proto::{EntryKind, FileAttr, ProtoError};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -23,9 +25,25 @@ use uuid::Uuid;
 struct WebDavState {
     client: BastionClient,
     share: String,
+    /// Per-mount HTTP Basic Auth header (`Basic base64("bastion:<token>")`), generated at mount time
+    /// so untrusted local processes on loopback cannot probe or access the WebDAV bridge.
+    expected_auth_header: String,
     /// Ephemeral in-memory store for macOS Finder metadata dotfiles (`.DS_Store`, `._*`)
     /// so Finder stays happy without polluting classified remote shares with OS metadata.
     ephemeral_dotfiles: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+}
+
+fn verify_loopback_basic_auth(expected: &str, headers: &HeaderMap) -> bool {
+    let Some(provided) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let a = Sha256::digest(expected.as_bytes());
+    let b = Sha256::digest(provided.as_bytes());
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 fn is_os_junk_path(path: &str) -> bool {
@@ -162,6 +180,14 @@ fn empty_response(status: StatusCode) -> Response<Body> {
 }
 
 async fn webdav_handler(State(state): State<WebDavState>, req: Request<Body>) -> Response<Body> {
+    if !verify_loopback_basic_auth(&state.expected_auth_header, req.headers()) {
+        return Response::builder()
+            .status(StatusCode::UNAUTHORIZED)
+            .header("WWW-Authenticate", "Basic realm=\"BastionFS Local Mount\"")
+            .body(Body::empty())
+            .unwrap();
+    }
+
     let method = req.method().clone();
     let headers = req.headers().clone();
     let path = normalize_dav_path(req.uri().path());
@@ -411,19 +437,24 @@ async fn handle_propfind(state: &WebDavState, path: &str, headers: &HeaderMap) -
     resp
 }
 
-/// Starts a localhost-only (`127.0.0.1`) WebDAV bridge for `share`.
-/// Returns `(bound_addr, server_task_handle)` so callers can mount it in Finder/Explorer.
+/// Starts a localhost-only (`127.0.0.1`) WebDAV bridge for `share` protected by a fresh
+/// per-mount CSPRNG HTTP Basic Auth password (`bastion:<token>`).
+/// Returns `(bound_addr, per_mount_token, server_task_handle)` so callers can mount it in Finder/Explorer.
 pub async fn start_localhost_webdav(
     client: BastionClient,
     share: String,
     port: u16,
-) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), ClientError> {
+) -> Result<(SocketAddr, String, tokio::task::JoinHandle<()>), ClientError> {
     let listener = TcpListener::bind(("127.0.0.1", port)).await?;
     let addr = listener.local_addr()?;
+
+    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let encoded = base64::engine::general_purpose::STANDARD.encode(format!("bastion:{token}"));
 
     let state = WebDavState {
         client,
         share,
+        expected_auth_header: format!("Basic {encoded}"),
         ephemeral_dotfiles: Arc::new(Mutex::new(HashMap::new())),
     };
 
@@ -436,5 +467,5 @@ pub async fn start_localhost_webdav(
         let _ = axum::serve(listener, router).await;
     });
 
-    Ok((addr, handle))
+    Ok((addr, token, handle))
 }

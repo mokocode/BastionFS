@@ -10,6 +10,7 @@ fuse = ["dep:fuser"]
 [dependencies]
 async-trait.workspace = true
 axum.workspace = true
+base64.workspace = true
 bastion-auth = { path = "../bastion-auth" }
 bastion-crypto = { path = "../bastion-crypto" }
 bastion-proto = { path = "../bastion-proto" }
@@ -19,6 +20,7 @@ reqwest.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 uuid.workspace = true

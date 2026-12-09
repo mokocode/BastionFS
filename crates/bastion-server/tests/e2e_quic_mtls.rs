@@ -2058,8 +2058,8 @@ async fn e2e_localhost_webdav_bridge_crud() {
     .await
     .unwrap();
 
-    // Start localhost-only WebDAV bridge
-    let (dav_addr, dav_task) = bastion_client_core::webdav::start_localhost_webdav(
+    // Start localhost-only WebDAV bridge (enforces per-mount Basic Auth)
+    let (dav_addr, dav_token, dav_task) = bastion_client_core::webdav::start_localhost_webdav(
         client.clone(),
         "defense-nord".into(),
         0,
@@ -2069,9 +2069,32 @@ async fn e2e_localhost_webdav_bridge_crud() {
     let base = format!("http://{dav_addr}");
     let http = reqwest::Client::new();
 
+    // 0. Unauthenticated or wrong-token local probes MUST be rejected with 401 Unauthorized
+    let unauth = http
+        .request(
+            reqwest::Method::from_bytes(b"PROPFIND").unwrap(),
+            format!("{base}/"),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 401);
+
+    let wrong_auth = http
+        .request(
+            reqwest::Method::from_bytes(b"PROPFIND").unwrap(),
+            format!("{base}/"),
+        )
+        .basic_auth("bastion", Some("wrong-token"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_auth.status(), 401);
+
     // 1. OPTIONS reports DAV class 1 & 2 for macOS Finder read-write mount
     let opt = http
         .request(reqwest::Method::OPTIONS, format!("{base}/"))
+        .basic_auth("bastion", Some(&dav_token))
         .send()
         .await
         .unwrap();
@@ -2084,6 +2107,7 @@ async fn e2e_localhost_webdav_bridge_crud() {
             reqwest::Method::from_bytes(b"MKCOL").unwrap(),
             format!("{base}/davdir"),
         )
+        .basic_auth("bastion", Some(&dav_token))
         .send()
         .await
         .unwrap();
@@ -2092,6 +2116,7 @@ async fn e2e_localhost_webdav_bridge_crud() {
     // 3. PUT uploads a file and GET reads it back
     let put = http
         .put(format!("{base}/davdir/hello.txt"))
+        .basic_auth("bastion", Some(&dav_token))
         .body("hello from finder webdav")
         .send()
         .await
@@ -2100,6 +2125,7 @@ async fn e2e_localhost_webdav_bridge_crud() {
 
     let get = http
         .get(format!("{base}/davdir/hello.txt"))
+        .basic_auth("bastion", Some(&dav_token))
         .send()
         .await
         .unwrap();
@@ -2112,6 +2138,7 @@ async fn e2e_localhost_webdav_bridge_crud() {
             reqwest::Method::from_bytes(b"PROPFIND").unwrap(),
             format!("{base}/davdir"),
         )
+        .basic_auth("bastion", Some(&dav_token))
         .header("Depth", "1")
         .send()
         .await
@@ -2123,12 +2150,18 @@ async fn e2e_localhost_webdav_bridge_crud() {
     // 5. macOS junk dotfiles (.DS_Store) are kept ephemeral and NEVER pollute remote share
     let ds_put = http
         .put(format!("{base}/.DS_Store"))
+        .basic_auth("bastion", Some(&dav_token))
         .body(vec![0u8, 1, 2, 3])
         .send()
         .await
         .unwrap();
     assert_eq!(ds_put.status(), 201);
-    let ds_get = http.get(format!("{base}/.DS_Store")).send().await.unwrap();
+    let ds_get = http
+        .get(format!("{base}/.DS_Store"))
+        .basic_auth("bastion", Some(&dav_token))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(ds_get.status(), 200);
     let remote_root = state.metadata.readdir("defense-nord", "/").unwrap();
     assert!(remote_root.iter().all(|e| !e.path.contains(".DS_Store")));
@@ -2139,6 +2172,7 @@ async fn e2e_localhost_webdav_bridge_crud() {
             reqwest::Method::from_bytes(b"LOCK").unwrap(),
             format!("{base}/davdir/hello.txt"),
         )
+        .basic_auth("bastion", Some(&dav_token))
         .send()
         .await
         .unwrap();
@@ -2151,6 +2185,7 @@ async fn e2e_localhost_webdav_bridge_crud() {
             reqwest::Method::from_bytes(b"UNLOCK").unwrap(),
             format!("{base}/davdir/hello.txt"),
         )
+        .basic_auth("bastion", Some(&dav_token))
         .send()
         .await
         .unwrap();
@@ -2159,6 +2194,7 @@ async fn e2e_localhost_webdav_bridge_crud() {
     // 7. DELETE enforces Cedar policy (Alice is not in security-admins -> 403 Forbidden!)
     let del = http
         .delete(format!("{base}/davdir/hello.txt"))
+        .basic_auth("bastion", Some(&dav_token))
         .send()
         .await
         .unwrap();
