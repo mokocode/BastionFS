@@ -653,6 +653,7 @@ impl ServerState {
                 path,
                 offset,
                 data,
+                truncate,
             } => {
                 let resource = match self.resource_for_existing_or_share(&share, &path) {
                     Ok(r) => r,
@@ -662,8 +663,8 @@ impl ServerState {
                     return FsResponse::Error(e);
                 }
 
-                // Load existing chunks ONLY when patching/appending at `offset > 0` (chunk-level CoW).
-                let (existing_chunks, existing_len) = if offset > 0 {
+                // Load existing chunks whenever patching in-place (`!truncate`), including partial writes at `offset == 0`.
+                let (existing_chunks, existing_len) = if !truncate {
                     match self.metadata.get_file_chunks(&share, &path) {
                         Ok((attr, chunks)) => (chunks, attr.size),
                         Err(StorageError::NotFound(_)) => (Vec::new(), 0),
@@ -675,7 +676,7 @@ impl ServerState {
 
                 let write_start = offset;
                 let write_end = write_start + data.len() as u64;
-                let new_total_size = if offset == 0 {
+                let new_total_size = if truncate {
                     write_end
                 } else {
                     existing_len.max(write_end)

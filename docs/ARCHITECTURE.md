@@ -91,7 +91,7 @@ BastionFS uses **QUIC (`quinn` + `rustls` TLS 1.3)** exclusively on the data pla
 - **NAT / Firewall Idle State:** Many enterprise firewalls expire idle UDP mappings after 30–60 seconds. `BastionClient` sends QUIC keep-alives every **10 seconds** (`max_idle_timeout = 120s`) and automatically performs a fresh mTLS handshake (`open_bi_with_reconnect`) if the OS slept, changed Wi-Fi/VPN, or crossed a dropped NAT mapping.
 - **Networks That Block Raw UDP:** BastionFS intentionally does **not** fall back to unauthenticated/TLS-wrapped TCP for the file stream (to avoid protocol downgrade complexity and TCP head-of-line blocking). In networks where perimeter firewalls block `4433/udp` globally:
   1. Permit `4433/udp` explicitly between client subnets and `bastion-server` IP(s), **or**
-  2. Encapsulate BastionFS inside an enterprise WireGuard / Tailscale / IPsec overlay tunnel (verified on `files.tailaefe47.ts.net` over Tailscale).
+  2. Encapsulate BastionFS inside an enterprise WireGuard / Tailscale / IPsec overlay tunnel (e.g. `files.example.ts.net` over Tailscale).
 
 ---
 
@@ -110,3 +110,27 @@ BastionFS enforces this differently depending on `pki.require_verified_attestati
 | **`pki.require_verified_attestation = true`** *(High-Assurance)* | Server **ignores** any self-reported boolean in `AuthExchangeRequest`. Client must submit a `HardwareAttestation` struct (`attestation_cert_pem` + `csr_signature_hex`) verified by `verify_hardware_attestation` (`crates/bastion-crypto/src/key_provider.rs`). | **Strong cryptographic proof:** Verifies (1) `attestation_cert_pem` is within its validity window (`not_before`..`not_after`) and chains to a root in `trusted_attestation_ca_paths` (TPM 2.0 EK/AIK CA, YubiKey PIV Attestation CA, or Apple Secure Enclave / MDM Attestation CA), and (2) `csr_signature_hex` is a valid **ECDSA-P256-SHA256** signature over the exact client `csr_pem`. Missing or invalid proof downgrades the session to `device_hardware_backed = false`, causing Cedar to deny classified shares. | **Production Classified / Defense / Regulated Shares** |
 | **BYO-PKI / Corporate Smartcard mTLS** (`trusted_client_ca_paths` + `external_mtls_hardware_backed = true`) | Client authenticates directly at the TLS 1.3 mTLS layer using a smartcard / YubiKey / MDM-provisioned client certificate issued by an enterprise Hardware CA (no `/v1/auth/exchange`). | **CA-enforced assurance:** Hardware backing relies on the enterprise CA's CP/CPS (non-exportable smartcard/PIV token issuance policies), mapped from live SCIM attributes. | **Enterprise Smartcard / AD CS / PIV Environments** |
 | **`pki.require_verified_attestation = false`** *(Default)* | Server trusts the client's declared `device_hardware_backed` flag alongside CSR key generation (`--hardware-key`). | **Self-asserted only:** A modified client software key could claim `true`. Useful for quick local evaluation or environments without an attestation PKI yet. | **Local Evaluation / Staging Only** |
+
+> **Client Key Provider Maturity Note:** Server-side cryptographic verification (`verify_hardware_attestation` in `crates/bastion-crypto/src/key_provider.rs`) is fully implemented and enforced when `require_verified_attestation = true`. On the client side, `AttestedHardwareKeyProvider` is currently a PEM/software reference implementation; native PKCS#11 / YubiKey PIV / TPM 2.0 / Apple Secure Enclave client key-generation drivers are on the roadmap.
+
+---
+
+### 3.5 Concurrency, File Locking & Conflict Model
+
+BastionFS deliberately optimizes for **immutable auditability and ransomware resilience** over stateful server-side byte-range lock tables:
+
+- **Last-Writer-Wins + Automatic Immutable History:** Concurrent full-file uploads (`PUT` / `bastion write`) update the active version atomically in SQLite/PostgreSQL metadata (`put_file_chunks`) using last-writer-wins semantics on the live pointer, while **every prior version is preserved in `file_versions`**. Concurrent writers cannot silently destroy each other's work — any overwritten revision can be inspected or restored instantly with `bastion versions` and `bastion restore`.
+- **In-Place Chunk Copy-on-Write (`write_at`):** Random-offset writes (`FsRequest::Write { truncate: false }`, used by Linux FUSE3 `pwrite`) preserve trailing bytes even at `offset == 0`, re-encrypting only the touched 1 MiB chunk(s) with fresh DEKs and nonces.
+- **SMB Oplocks / Byte-Range Locks:** Distributed SMB-style opportunistic locks (`oplocks`) and POSIX `fcntl` advisory/mandatory byte-range locks are **not implemented**. Workflows requiring strict single-writer file locks on monolithic binary formats (e.g. multi-user shared `.xlsx` or CAD locking) should coordinate externally or use `bastion versions` for conflict recovery.
+
+---
+
+### 3.6 Server-Side Envelope Encryption vs. Client-Side E2EE
+
+BastionFS implements **per-chunk server-side envelope encryption** (each 1 MiB chunk gets a unique CSPRNG AES-256-GCM DEK wrapped by a share KEK in `SealedKeyStore` with share-bound AAD) rather than client-side zero-knowledge E2EE:
+
+- **Why server-side envelope encryption?**
+  - Supports **real-time SCIM 2.0 offboarding and group revocation** on open connections without re-keying or distributing share keys to 100s of client endpoints.
+  - Enables **Cedar ABAC/MAC enforcement per path and clearance** alongside native **macOS Finder (`mount_webdav`)**, **Windows Explorer**, and **Linux FUSE3** without requiring client-side keychains per share.
+  - Protects chunks at rest on local disks, SANs, and S3/MinIO buckets — compromised object storage or raw disk snapshots yield only ciphertext.
+- **Threat Model & Memory Custody:** Because `bastion-server` unwraps chunk DEKs during authorized QUIC/mTLS requests, **an attacker with root/memory-dump access to a running `bastion-server` process can read active unencrypted chunk buffers or wrapped keys in RAM**. Mitigate this by treating `bastion-server` as a Tier-0 hardened host (`deploy/bastionfs.service` sandbox, dedicated service user, strict SSH/admin access) and storing `BASTION_MASTER_KEY` / `master.key` in an external KMS/HSM — never alongside chunk backups.

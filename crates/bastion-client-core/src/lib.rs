@@ -643,7 +643,9 @@ impl BastionClient {
         let mut offset = 0u64;
         let mut last_ver = 1u64;
         for slice in data.chunks(STREAM_CHUNK) {
-            let (_, ver) = self.write(share, path, offset, slice.to_vec()).await?;
+            let (_, ver) = self
+                .write_with_truncate(share, path, offset, slice.to_vec(), offset == 0)
+                .await?;
             offset += slice.len() as u64;
             last_ver = ver;
         }
@@ -753,6 +755,7 @@ impl BastionClient {
         }
     }
 
+    /// Writes bytes to `path` (`truncate = true` replaces existing contents at `offset == 0`).
     pub async fn write(
         &self,
         share: &str,
@@ -760,12 +763,38 @@ impl BastionClient {
         offset: u64,
         data: Vec<u8>,
     ) -> Result<(u64, u64), ClientError> {
+        self.write_with_truncate(share, path, offset, data, offset == 0)
+            .await
+    }
+
+    /// Patches bytes in-place via chunk-level Copy-on-Write without truncating existing bytes (POSIX `pwrite`),
+    /// even when `offset == 0`.
+    pub async fn write_at(
+        &self,
+        share: &str,
+        path: &str,
+        offset: u64,
+        data: Vec<u8>,
+    ) -> Result<(u64, u64), ClientError> {
+        self.write_with_truncate(share, path, offset, data, false)
+            .await
+    }
+
+    pub async fn write_with_truncate(
+        &self,
+        share: &str,
+        path: &str,
+        offset: u64,
+        data: Vec<u8>,
+        truncate: bool,
+    ) -> Result<(u64, u64), ClientError> {
         match self
             .request(FsRequest::Write {
                 share: share.into(),
                 path: path.into(),
                 offset,
                 data,
+                truncate,
             })
             .await?
         {

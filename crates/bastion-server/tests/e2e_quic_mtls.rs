@@ -2010,6 +2010,27 @@ async fn e2e_binary_framing_chunk_range_read_and_cow_write() {
     let restored = client.read_all("defense-nord", "/big.bin").await.unwrap();
     assert_eq!(restored, original);
 
+    // 5. Partial write at offset == 0 via `write_at` (e.g. POSIX FUSE pwrite updating a 4 KiB header)
+    // MUST NOT truncate the 3.5 MiB file and MUST preserve unmodified trailing chunks!
+    let header_patch = vec![0xABu8; 4096];
+    client
+        .write_at("defense-nord", "/big.bin", 0, header_patch.clone())
+        .await
+        .unwrap();
+    let (_, chunks_v4) = state
+        .metadata
+        .get_file_chunks("defense-nord", "/big.bin")
+        .unwrap();
+    assert_eq!(chunks_v4.len(), 4);
+    assert_ne!(chunks_v4[0].chunk_hash, chunks_v1[0].chunk_hash);
+    assert_eq!(chunks_v4[1].chunk_hash, chunks_v1[1].chunk_hash);
+    assert_eq!(chunks_v4[2].chunk_hash, chunks_v1[2].chunk_hash);
+    assert_eq!(chunks_v4[3].chunk_hash, chunks_v1[3].chunk_hash);
+    let after_header_patch = client.read_all("defense-nord", "/big.bin").await.unwrap();
+    assert_eq!(after_header_patch.len(), original.len());
+    assert_eq!(&after_header_patch[..4096], &header_patch[..]);
+    assert_eq!(&after_header_patch[4096..], &original[4096..]);
+
     client.close();
     qt.abort();
     ht.abort();

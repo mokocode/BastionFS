@@ -98,6 +98,10 @@ pub enum FsRequest {
         path: String,
         offset: u64,
         data: Vec<u8>,
+        /// When `true`, replaces the entire file (truncating size to `offset + data.len()`).
+        /// When `false`, patches existing bytes in-place via chunk-level Copy-on-Write even at `offset == 0`.
+        #[serde(default)]
+        truncate: bool,
     },
     Mkdir {
         share: String,
@@ -405,12 +409,14 @@ where
             path,
             offset,
             data,
+            truncate,
         } => {
             let hdr = FsRequest::Write {
                 share: share.clone(),
                 path: path.clone(),
                 offset: *offset,
                 data: Vec::new(),
+                truncate: *truncate,
             };
             (
                 serde_json::to_vec(&hdr).map_err(|e| ProtoError::Frame(e.to_string()))?,

@@ -195,7 +195,7 @@ impl Filesystem for BastionFuseFs {
             reply.error(libc::ENOENT);
             return;
         };
-        match self.rt.block_on(self.client.write(
+        match self.rt.block_on(self.client.write_at(
             &self.share,
             &path,
             offset.max(0) as u64,
