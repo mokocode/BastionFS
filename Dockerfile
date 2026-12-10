@@ -1,5 +1,5 @@
 # Multi-stage production Dockerfile for BastionFS Server & CLI
-FROM rust:1.86-slim-bookworm AS builder
+FROM rust:bookworm AS builder
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
