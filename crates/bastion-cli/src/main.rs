@@ -662,7 +662,7 @@ async fn main() -> Result<()> {
 
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             {
-                let _ = mountpoint;
+                let _ = (mountpoint, &capability_url);
                 println!(
                     "BastionFS localhost WebDAV bridge for share '{share}' listening at {dav_url}"
                 );
