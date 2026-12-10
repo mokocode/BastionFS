@@ -1,4 +1,4 @@
-# BastionFS — Architecture and Security Specification (v1.4.0)
+# BastionFS — Architecture and Security Specification (v0.5.0)
 
 **Goal:** Replace SMB + Kerberos with a modern, Zero Trust network filesystem written in **Rust**, designed for high-security enterprises and defense environments — supporting both connected corporate networks (**Microsoft Entra ID / Authentik**) and fully isolated/air-gapped zones (**on-prem Authentik or static Ed25519 JWKS + internal PKI**).
 

@@ -83,8 +83,8 @@ entra_cae_enabled = true
 #                         Clients verify the offline Ed25519 signature before installing.
 mode = "mdm"
 # Non-blocking notice printed to clients older than this version:
-# recommended_client_version = "1.4.0"
+# recommended_client_version = "0.5.0"
 # Hard enforcement (returns 426 Upgrade Required on login for older clients):
-# min_client_version = "1.4.0"
+# min_client_version = "0.5.0"
 # Required only when mode = "builtin" (populated via `bastion admin sign-release`):
 # release_dir = "/var/lib/bastionfs/releases"

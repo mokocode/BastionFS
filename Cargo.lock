@@ -276,7 +276,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "bastion-auth"
-version = "1.4.1"
+version = "0.5.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -293,7 +293,7 @@ dependencies = [
 
 [[package]]
 name = "bastion-cli"
-version = "1.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "bastion-auth",
@@ -311,7 +311,7 @@ dependencies = [
 
 [[package]]
 name = "bastion-client-core"
-version = "1.4.1"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -334,7 +334,7 @@ dependencies = [
 
 [[package]]
 name = "bastion-crypto"
-version = "1.4.1"
+version = "0.5.0"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -358,7 +358,7 @@ dependencies = [
 
 [[package]]
 name = "bastion-policy"
-version = "1.4.1"
+version = "0.5.0"
 dependencies = [
  "cedar-policy",
  "serde",
@@ -368,7 +368,7 @@ dependencies = [
 
 [[package]]
 name = "bastion-proto"
-version = "1.4.1"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "serde",
@@ -380,7 +380,7 @@ dependencies = [
 
 [[package]]
 name = "bastion-server"
-version = "1.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -414,7 +414,7 @@ dependencies = [
 
 [[package]]
 name = "bastion-storage"
-version = "1.4.1"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "bastion-auth",
